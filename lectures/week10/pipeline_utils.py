@@ -12,6 +12,7 @@ Contents
     CudaPrefetcher                      overlaps the host-to-device copy with compute (CUDA only)
     run_epochs                          a tiny training loop that times data wait and step time
 """
+
 import time
 
 import numpy as np
@@ -47,9 +48,9 @@ class SyntheticDataset(torch.utils.data.Dataset):
         return len(self.x)
 
     def __getitem__(self, i):
-        time.sleep(self.delay)                       # fixed cost of one call
+        time.sleep(self.delay)  # fixed cost of one call
         x = self.x[i]
-        x = (x - x.mean()) / (x.std() + 1e-6)        # per-sample transform
+        x = (x - x.mean()) / (x.std() + 1e-6)  # per-sample transform
         return torch.from_numpy(x), int(self.y[i])
 
 
@@ -61,7 +62,7 @@ class BatchedDataset(SyntheticDataset):
     """
 
     def __getitems__(self, indices):
-        time.sleep(self.delay)                       # the fixed cost is paid once per batch
+        time.sleep(self.delay)  # the fixed cost is paid once per batch
         idx = np.asarray(indices)
         x = self.x[idx]
         x = (x - x.mean(axis=1, keepdims=True)) / (x.std(axis=1, keepdims=True) + 1e-6)
@@ -73,14 +74,29 @@ def passthrough(batch):
 
     Defined at module level (not a lambda) so worker processes can pickle it.
     """
+    # note here that the DataLoader calls collate_fn with a list of the return values of __getitem__ or __getitems__, so for BatchedDataset it is a list of one element, which is a pair of tensors.
+    # We just return that pair.
+    # you can also do batch = batch[0] and then return batch[0], batch[1] if you want to be more explicit, or do batch related matrix operations.
     return batch
 
 
-def make_loader(dataset, batch_size=32, workers=0, pin=False, persistent=False,
-                prefetch_factor=None, collate_fn=None):
-    kwargs = dict(batch_size=batch_size, shuffle=False, num_workers=workers,
-                  pin_memory=pin, collate_fn=collate_fn)
-    if workers > 0:                                  # these two are only valid with workers
+def make_loader(
+    dataset,
+    batch_size=32,
+    workers=0,
+    pin=False,
+    persistent=False,
+    prefetch_factor=None,
+    collate_fn=None,
+):
+    kwargs = dict(
+        batch_size=batch_size,
+        shuffle=False,
+        num_workers=workers,
+        pin_memory=pin,
+        collate_fn=collate_fn,
+    )
+    if workers > 0:  # these two are only valid with workers
         kwargs["persistent_workers"] = persistent
         if prefetch_factor is not None:
             kwargs["prefetch_factor"] = prefetch_factor
@@ -108,8 +124,10 @@ class CudaPrefetcher:
             self.batch = None
             return
         with torch.cuda.stream(self.stream):
-            self.batch = (x.to(self.device, non_blocking=True),
-                          y.to(self.device, non_blocking=True))
+            self.batch = (
+                x.to(self.device, non_blocking=True),
+                y.to(self.device, non_blocking=True),
+            )
 
     def __iter__(self):
         return self
@@ -117,9 +135,9 @@ class CudaPrefetcher:
     def __next__(self):
         if self.batch is None:
             raise StopIteration
-        torch.cuda.current_stream().wait_stream(self.stream)     # copy finished?
+        torch.cuda.current_stream().wait_stream(self.stream)  # copy finished?
         batch = self.batch
-        for t in batch:                                          # tell the allocator who uses it
+        for t in batch:  # tell the allocator who uses it
             t.record_stream(torch.cuda.current_stream())
         self._preload()
         return batch
@@ -130,7 +148,9 @@ def make_model(feature_dim=224):
     return nn.Sequential(nn.Linear(feature_dim, 256), nn.ReLU(), nn.Linear(256, 10))
 
 
-def run_epochs(loader, epochs=3, non_blocking=False, prefetch=False, item_every=1, device=None):
+def run_epochs(
+    loader, epochs=3, non_blocking=False, prefetch=False, item_every=1, device=None
+):
     """Train a tiny model for `epochs` passes over `loader`.
 
     Timing follows the recipe from the slides:
@@ -155,12 +175,13 @@ def run_epochs(loader, epochs=3, non_blocking=False, prefetch=False, item_every=
     for _ in range(epochs):
         it = iter(CudaPrefetcher(loader, device) if prefetch else loader)
         while True:
-            sync(); t0 = time.perf_counter()
+            sync()
+            t0 = time.perf_counter()
             try:
                 x, y = next(it)
             except StopIteration:
                 break
-            t1 = time.perf_counter()                 # data wait: host time, no sync before this
+            t1 = time.perf_counter()  # data wait: host time, no sync before this
             if not prefetch:
                 x = x.to(device, non_blocking=non_blocking)
                 y = y.to(device, non_blocking=non_blocking)
@@ -169,12 +190,19 @@ def run_epochs(loader, epochs=3, non_blocking=False, prefetch=False, item_every=
             loss.backward()
             opt.step()
             if steps % item_every == 0:
-                total_loss += loss.item()            # .item() waits for the GPU
+                total_loss += loss.item()  # .item() waits for the GPU
             checksum += x.double().sum()
-            sync(); t2 = time.perf_counter()
+            sync()
+            t2 = time.perf_counter()
             data_wait += t1 - t0
             step_time += t2 - t1
             steps += 1
     sync()
-    return dict(seconds=time.perf_counter() - start, data_wait=data_wait, step=step_time,
-                steps=steps, checksum=checksum.item(), loss=float(loss.item()))
+    return dict(
+        seconds=time.perf_counter() - start,
+        data_wait=data_wait,
+        step=step_time,
+        steps=steps,
+        checksum=checksum.item(),
+        loss=float(loss.item()),
+    )

@@ -87,3 +87,7 @@ if __name__ == "__main__":
     ap.add_argument("--steps", type=int, default=5)
     a = ap.parse_args()
     launch(worker, a.world_size, a.steps)
+    
+    # the definition of launch() is in dist_utils.py, but here it is for reference:
+    # def launch(fn, world_size, *args):
+        # mp.spawn(fn, args=(world_size, *args), nprocs=world_size, join=True)

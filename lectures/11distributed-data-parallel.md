@@ -305,18 +305,78 @@ mp.spawn(demo, args=(world_size,), nprocs=world_size, join=True)
 
 ---
 
+## 🪣 What a "bucket" actually is
+
+DDP does not launch one all-reduce per parameter 
+   - a 100M-parameter model has thousands of tensors, and per-tensor collectives would be **latency-bound**.
+
+Instead it flattens gradients into contiguous buffers of about `bucket_cap_mb`
+bytes (default **25 MB**), filled in **reverse layer order** (backward visits the
+last layer first).
+
+```python
+ddp = DDP(model, bucket_cap_mb=25)          # the knob
+```
+
+---
+
+A 100M-parameter model (fp32) has **400 MB** of gradients:
+
+| bucket size | buckets | when the first all-reduce can start | outcome |
+|---:|---:|---|---|
+| 400 MB | 1 | after the **last** backward | ❌ no overlap — the bottom trace |
+| 25 MB (default) | 16 | after the first bucket fills | ✅ most of it hidden — the top trace |
+| 1 MB | 400 | almost immediately | ⚠️ 400 small messages, latency-bound |
+
+- A **full** bucket launches its all-reduce **asynchronously**; backward keeps running
+- 🧱 The **last** bucket has no backward left to hide behind — that is the  *exposed communication* on the `05_ddp_scaling.py` table
+
+> "Gradients become ready in reverse layer order; buckets follow the same order."
+
+---
+
+## 🔬 Seeing the overlap: `no_sync()`
+
+How do you know the overlap is working? **Measure the step with and without
+communication** and subtract:
+
+```python
+# inside a normal step: the all-reduce is launched by DDP's hooks, overlapped
+loss = loss_fn(model(x), y)
+loss.backward()
+
+# same step, communication OFF: gradients accumulate, nothing is all-reduced
+with ddp.no_sync():
+    loss = loss_fn(model(x), y)
+    loss.backward()
+```
+
+---
+## 🧱 PyTorch `DataParallel`
+
+>a module that enables single-machine, multi-GPU training by replicating the model across available GPUs and splitting the input batch into chunks for parallel processing
+
+```Python
+if torch.cuda.device_count() > 1:
+    model = nn.DataParallel(model)
+model.to(device)   
+```
+
+---
+
 ## ⚖️ DDP versus `DataParallel`
 
 | | `DataParallel` | `DistributedDataParallel` |
 |---|---|---|
 | processes | one, with threads | **one per GPU** |
 | machines | one | one or many |
-| Python GIL | threads contend | **no sharing** |
+| **Python GIL** | threads contend | **no sharing** |
 | speed | usually slower, even on one machine | the recommended way |
 
 - 🔁 Weeks 3–4: one process per core avoids the GIL. Same reason here.
 
 > From the official DDP tutorial: DataParallel "is usually slower than DistributedDataParallel even on a single machine".
+- due to the Global Interpreter Lock (GIL) bottleneck and significant overhead from replicating the model in every forward pass.
 
 ---
 
