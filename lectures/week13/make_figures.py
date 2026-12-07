@@ -3,6 +3,7 @@ Week 13 - generate the slide figures (SVG) into ../img/.
 
 Run:  python make_figures.py                 # writes ../img/w13-*.svg
       python make_figures.py --png DIR       # also writes PNG previews into DIR
+      python make_figures.py w13-fusion      # only the figures named
 
 All figures are drawn by this script (no third-party images). They are schematic, except
 w13-continuous-batching, which plots the scheduler of 04_batching_sim.py on 10 small requests.
@@ -194,23 +195,63 @@ def fig_continuous_batching():
     return fig
 
 
+def fig_cuda_vs_triton():
+    """10 elements, 4 per block: CUDA gives each element its own thread, Triton gives each
+    program a whole block (the same run as part 1 of 05_triton_kernels.py)."""
+    fig, ax = blank((10.5, 4.6), (0, 32), (-0.4, 13.6))
+    cell, gap, ggap = 1.9, 0.15, 1.6
+    gw = 4 * cell + 3 * gap
+    x0 = (32 - (3 * gw + 2 * ggap)) / 2
+    ax.text(16, 12.9, "CUDA (Week 8): you write the work of ONE thread = one element",
+            ha="center", fontsize=14, weight="bold", color=BLUE)
+    for b in range(3):
+        gx = x0 + b * (gw + ggap)
+        ax.text(gx + gw / 2, 10.6, f"block {b}", ha="center", fontsize=12.5, color=GRAY)
+        for t in range(4):
+            i = 4 * b + t
+            idle = i >= 10
+            box(ax, gx + t * (cell + gap), 8.4, cell, 1.7, "idle" if idle else f"i={i}",
+                fc=GRAY_L if idle else BLUE_L, ec=GRAY if idle else BLUE, fs=12)
+    ax.text(16, 7.2, "each thread computes  i = blockIdx.x * blockDim.x + threadIdx.x;   if (i < n) ...",
+            ha="center", fontsize=12, family="DejaVu Sans Mono", color=INK)
+    ax.text(16, 5.7, "Triton: you write the work of ONE program = a whole block of elements",
+            ha="center", fontsize=14, weight="bold", color=GREEN)
+    for b in range(3):
+        gx = x0 + b * (gw + ggap)
+        box(ax, gx - 0.25, 1.4, gw + 0.5, 2.9, "", fc="white", ec=GREEN, lw=1.8, r=0.15)
+        ax.text(gx + gw / 2, 4.75, f"program {b}", ha="center", fontsize=12.5, color=GREEN)
+        for t in range(4):
+            i = 4 * b + t
+            off = i >= 10
+            box(ax, gx + t * (cell + gap), 1.8, cell, 1.7, "mask" if off else str(i),
+                fc=RED_L if off else GREEN_L, ec=RED if off else GREEN, fs=12)
+    ax.text(16, 0.2, "each program computes  offsets = pid * 4 + tl.arange(0, 4);   mask = offsets < n",
+            ha="center", fontsize=12, family="DejaVu Sans Mono", color=INK)
+    return fig
+
+
 TEXT_SCALE = {"w13-fusion": 1.15, "w13-compile-stack": 1.1, "w13-export-paths": 1.1,
-              "w13-prefill-decode": 1.3, "w13-continuous-batching": 1.2, "w13-kv-cache": 1.15}
+              "w13-prefill-decode": 1.3, "w13-continuous-batching": 1.2, "w13-kv-cache": 1.15,
+              "w13-cuda-vs-triton": 1.1}
 
 FIGS = {"w13-fusion": fig_fusion, "w13-compile-stack": fig_compile_stack,
         "w13-export-paths": fig_export_paths, "w13-prefill-decode": fig_prefill_decode,
-        "w13-kv-cache": fig_kv_cache, "w13-continuous-batching": fig_continuous_batching}
+        "w13-kv-cache": fig_kv_cache, "w13-continuous-batching": fig_continuous_batching,
+        "w13-cuda-vs-triton": fig_cuda_vs_triton}
 
 if __name__ == "__main__":
     png = Path(sys.argv[sys.argv.index("--png") + 1]) if "--png" in sys.argv else None
     OUT.mkdir(parents=True, exist_ok=True)
     if png:
         png.mkdir(parents=True, exist_ok=True)
+    only = [a for a in sys.argv[1:] if a in FIGS]       # e.g. python make_figures.py w13-fusion
     for name, fn in FIGS.items():
+        if only and name not in only:
+            continue
         fig = fn()
         for t in fig.findobj(matplotlib.text.Text):      # slides are viewed from afar: bigger text
             t.set_fontsize(t.get_fontsize() * TEXT_SCALE.get(name, 1.0))
-        fig.savefig(OUT / f"{name}.svg", format="svg")
+        fig.savefig(OUT / f"{name}.svg", format="svg", metadata={"Date": None})
         if png:
             fig.savefig(png / f"{name}.png", dpi=110)
         plt.close(fig)

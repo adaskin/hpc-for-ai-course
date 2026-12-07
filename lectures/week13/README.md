@@ -1,10 +1,10 @@
 ## Week 13: fast inference
 
-Slides: `../13inference-optimisation.md` (Marp). The deck covers the syllabus topic "Inference Optimisation & Serving": why inference is different from training, `torch.compile` (TorchDynamo and TorchInductor, fusion, graph breaks, recompiles, modes), exporting to ONNX and running it with ONNX Runtime, TensorRT (conceptual), and LLM serving (prefill and decode, the KV cache, continuous batching, vLLM and PagedAttention). It follows the official *Introduction to torch.compile* and *Export a PyTorch model to ONNX* tutorials, the `torch.compile` docstring, the TensorRT *Quick Start Guide*, the vLLM blog post and the vLLM docs.
+Slides: `../13inference-optimisation.md` (Marp). The deck covers the syllabus topic "Inference Optimisation & Serving": why inference is different from training, `torch.compile` (TorchDynamo and TorchInductor, fusion, graph breaks, recompiles, modes), writing GPU kernels in Triton, exporting to ONNX and running it with ONNX Runtime, TensorRT (conceptual), and LLM serving (prefill and decode, the KV cache, continuous batching, vLLM and PagedAttention). It ends with one element-wise kernel written with every GPU tool of the course (eager PyTorch, `torch.compile`, CuPy, Numba CUDA, CUDA C++, Triton). It follows the official *Introduction to torch.compile* and *Export a PyTorch model to ONNX* tutorials, the `torch.compile` docstring, the TensorRT *Quick Start Guide*, the vLLM blog post, the vLLM docs, and Triton's *Introduction*, *Vector Addition* tutorial and debugging guide.
 
 ## Scripts
 
-All scripts run on a CPU. Run them from this directory.
+All scripts run on a CPU. Run them from this directory. Without a GPU, `05` and `06` only check correctness (Triton interpreter, Numba simulator); their timings need a GPU.
 
 | File | Deck topic | What it shows |
 |---|---|---|
@@ -12,20 +12,26 @@ All scripts run on a CPU. Run them from this directory.
 | `02_benchmark.py` | lab | the same model in eager, `torch.compile` and ONNX Runtime at batch 1 and 64: first call, median latency, samples/s, and an `assert_close` check (`--model cnn` or `mlp`) |
 | `03_kv_cache.py` | KV cache | a tiny decoder written from scratch, greedy generation with and without a KV cache (same tokens, time per token), and the KV cache size of real models |
 | `04_batching_sim.py` | continuous batching | a simulation of static vs continuous batching (throughput, slot use, waiting time); no model |
-| `make_figures.py` | all | regenerates the six `../img/w13-*.svg` figures (`--png DIR` for previews) |
+| `05_triton_kernels.py` | Triton | which program writes which element (10 elements, block 4), the official vector-add kernel, and our running example as one Triton kernel, checked against PyTorch; on a GPU also timed against eager and `torch.compile` with `triton.testing.do_bench` |
+| `06_compare_backends.py` | one kernel, every GPU tool | `y = gelu(2x + 1) * sigmoid(x)` in eager PyTorch, `torch.compile`, CuPy arrays, CuPy `ElementwiseKernel`, Numba CUDA, CUDA C++ (`cupy.RawKernel`) and Triton: max error vs eager, and on a GPU the median time, GB/s and speed-up |
+| `make_figures.py` | all | regenerates the seven `../img/w13-*.svg` figures (`--png DIR` for previews; name figures to draw only those) |
 
 ## Lab
 
 Run `02_benchmark.py` on Colab (T4) and on your laptop, for both `--model cnn` and `--model mlp`, then fill in the answer sheet on the slides. On a GPU install `onnxruntime-gpu`; the script then asks ONNX Runtime for the CUDA provider.
+
+Then run `05_triton_kernels.py` and `06_compare_backends.py` on the Colab T4 (`pip install cupy-cuda12x numba-cuda` first) and fill in the "Your T4 (ms)" column of the bytes-to-milliseconds slide.
 
 ## Setup
 
 ```bash
 pip install torch onnx onnxscript onnxruntime matplotlib     # matplotlib only for make_figures.py
 python 02_benchmark.py
+pip install triton numba-cuda                                 # 05, 06 (Linux CUDA builds of PyTorch already include triton)
+pip install cupy-cuda12x                                      # 06 on a GPU only
 ```
 
-`torch.compile` needs a C++ compiler on a CPU (Colab and most Linux machines have one). Checked with PyTorch 2.15, ONNX Runtime 1.29, onnx 1.23 and onnxscript 0.7 on a 4-core Intel Xeon. vLLM and TensorRT are not needed: their code is only read on the slides.
+`torch.compile` needs a C++ compiler on a CPU (Colab and most Linux machines have one). Checked with PyTorch 2.15, ONNX Runtime 1.29, onnx 1.23 and onnxscript 0.7 on a 4-core Intel Xeon. vLLM and TensorRT are not needed: their code is only read on the slides. `05` and `06` were checked with Triton 3.9 and numba-cuda (Numba 0.68).
 
 ## Preparation notes: what was checked, and what was not
 
@@ -44,4 +50,10 @@ python 02_benchmark.py
 | Batching numbers | a simulation with an assumed step-time model (`04`), not a measured server |
 | "Not only PyTorch" table | names only, not read in detail; check each project's docs |
 | Benchmark timings | one run each on a shared 4-core CPU container; numbers move by 10–30% between runs: re-run and use your own |
+| Triton: "Scalar Program, Blocked Threads" vs "Blocked Program, Scalar Threads", the list of automatic optimisations, vector-add code and quotes, interpreter quotes | read in Triton's *Introduction*, the *Vector Addition* tutorial and the debugging guide (their sources on GitHub) |
+| Triton hardware: README "Compute Capability 8.0+"; PyTorch accepts 7.0+ | Triton README; the `GPUTooOldForTriton` message in PyTorch 2.15 |
+| Triton kernels in `05` | ran in the interpreter on the CPU (outputs on the slides); compiled to a `sm_75` (T4) cubin with Triton 3.9; **not run** on a GPU |
+| Numba kernel in `06` | ran in the Numba CUDA simulator; compiled for `sm_75` with `cuda.compile_ptx`: no fp64 instructions with `float32(...)` constants, 98 without them |
+| CUDA C++ kernel and `ElementwiseKernel` body in `06` | compiled with NVRTC for `compute_75`; CuPy itself **not run** (it needs a GPU) |
+| Bytes-to-milliseconds table (44 vs 8 bytes per element, 0.42 / 2.3 / 5.0 ms) | **our arithmetic** with the T4 data-sheet bandwidth (320 GB/s); not measured |
 | Everything on GPUs | **not run**: no GPU was available while preparing this week |
