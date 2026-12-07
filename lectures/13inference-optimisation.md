@@ -23,7 +23,7 @@ style: |
 # YZM 513 – High-Performance Programming for AI
 
 ### Week 13: Fast Inference 🚀
-### torch.compile · ONNX Runtime · TensorRT · KV cache · vLLM
+### torch.compile · Triton · ONNX Runtime · TensorRT · KV cache · vLLM
 
 **İstanbul Medeniyet Üniversitesi**
 AI Engineering M.Sc. – Fall 2026
@@ -45,7 +45,7 @@ Week 8–9    writing kernels, making them fast
 Week 10     feeding the GPU               DataLoader pipelines
 Week 11     many GPUs, data parallel      DDP, all-reduce, FSDP
 Week 12     big models, small numbers     model parallelism, ZeRO, AMP, INT8
-Week 13     fast inference                torch.compile, ONNX, KV cache   ← TODAY
+Week 13     fast inference                compile, Triton, ONNX, KV cache  ← TODAY
 Week 14–15  project presentations
 ```
 
@@ -57,7 +57,7 @@ Week 14–15  project presentations
 
 By the end, you should be able to explain and test five different ideas:
 
-1. **Run the existing PyTorch model efficiently:** `eval`, inference mode, and `torch.compile`.
+1. **Run the existing PyTorch model efficiently:** `eval`, inference mode, `torch.compile`, and your own kernel in Triton.
 2. **Move a model to another runtime:** what an ONNX file contains, and why export needs an example input.
 3. **Optimise for specific NVIDIA hardware:** how TensorRT differs from ONNX and ONNX Runtime.
 4. **Generate text efficiently:** prefill, decode, and the KV cache.
@@ -390,7 +390,174 @@ It may help little when:
 
 Before moving on, check three measurements separately: **first-call time, warmed-up latency, and number of compilations**.
 
-`torch.compile` still runs within PyTorch. The next section addresses a different requirement: using the model in another language, runtime, or deployment environment.
+---
+
+<!-- _class: lead -->
+
+# 🔱 Triton: writing the GPU kernel yourself
+
+
+---
+## What is Triton, and why look at it now?
+
+**Triton** is a language and compiler for writing GPU kernels in Python. You mark a Python function with `@triton.jit`; Triton compiles it for your GPU at the first launch.
+
+You have already used it: on a GPU, Inductor (inside `torch.compile`) writes its fused kernels in Triton.
+
+Why write a kernel yourself?
+
+- a new operation with no library kernel (a new attention or quantisation variant)
+- one hot operation that the compiler does not fuse well
+- Project 2, Track C (custom kernels)
+
+> ⚠️ Not **NVIDIA Triton Inference Server**, the serving product from Week 4: same name, different tool.
+
+
+---
+
+## 🧠 CUDA thinks in threads, Triton thinks in blocks
+
+| | CUDA (Week 8) | Triton |
+|---|---|---|
+| Official name of the model | "Scalar Program, Blocked Threads" | "Blocked Program, Scalar Threads" |
+| You write the work of | one **thread**: one element | one **program**: a block of elements |
+| "Who am I?" | `blockIdx.x * blockDim.x + threadIdx.x` | `tl.program_id(0)` |
+| Coalescing, shared memory (Week 9) | you arrange them | the compiler does |
+
+The Triton compiler applies, among others, "automatic coalescing, thread swizzling, pre-fetching, automatic vectorization, ... shared memory allocation/synchronization".
+
+> Quotes from the *Introduction* of Triton's programming guide.
+
+
+---
+
+## 🖼️ One thread per element vs one program per block
+
+![h:440](img/w13-cuda-vs-triton.svg)
+
+> The same tiny run as `05_triton_kernels.py`: 10 elements, block size 4, so 3 blocks (CUDA) or 3 programs (Triton). The last one has 2 empty slots.
+
+
+---
+
+## 🛠️ Vector add: the official first tutorial
+
+```python
+@triton.jit
+def add_kernel(x_ptr, y_ptr, output_ptr, n_elements, BLOCK_SIZE: tl.constexpr):
+    pid = tl.program_id(axis=0)                       # which program am I?
+    block_start = pid * BLOCK_SIZE
+    offsets = block_start + tl.arange(0, BLOCK_SIZE)  # the block I own: a vector of indices
+    mask = offsets < n_elements                       # the last block may stick out
+    x = tl.load(x_ptr + offsets, mask=mask)           # load the whole block at once
+    y = tl.load(y_ptr + offsets, mask=mask)
+    tl.store(output_ptr + offsets, x + y, mask=mask)
+```
+
+- A tensor argument is "implicitly converted into a pointer to its first element"
+- `BLOCK_SIZE: tl.constexpr` is known at compile time, so it can be used as a shape
+- No loop over elements and no `if`: the **mask** replaces CUDA's `if (i < n)`
+
+> From Triton's *Vector Addition* tutorial; also part 2 of `week13/05_triton_kernels.py`.
+
+
+---
+
+## 🚀 Launching it: the grid
+
+```python
+def add(x, y):
+    output = torch.empty_like(x)                      # preallocate the output
+    n_elements = output.numel()
+    grid = lambda meta: (triton.cdiv(n_elements, meta["BLOCK_SIZE"]),)   # how many programs
+    add_kernel[grid](x, y, output, n_elements, BLOCK_SIZE=1024)
+    return output                                     # asynchronous, like a CUDA launch
+```
+
+**Worked numbers** (the tutorial's size, deliberately not a multiple of 1024):
+
+- n = 98 432, `BLOCK_SIZE` = 1024 → `cdiv(98432, 1024)` = **97 programs**
+- programs 0–95 are full: 96 × 1024 = 98 304 elements
+- program 96 has 98 432 − 98 304 = **128** real elements; the mask switches off the other 896
+
+Check it as the tutorial does: `(add(x, y) - (x + y)).abs().max()` prints `0.0`
+
+
+---
+
+## 🔍 Who wrote each element?
+
+**Problem:** 10 elements, `BLOCK_SIZE = 4`. Which program handles which element?
+
+```python
+@triton.jit
+def who_kernel(out_ptr, n_elements, BLOCK_SIZE: tl.constexpr):
+    pid = tl.program_id(axis=0)
+    offsets = pid * BLOCK_SIZE + tl.arange(0, BLOCK_SIZE)
+    mask = offsets < n_elements
+    tl.store(out_ptr + offsets, pid + tl.zeros([BLOCK_SIZE], dtype=tl.int32), mask=mask)
+
+who_kernel[(triton.cdiv(10, 4),)](out, 10, BLOCK_SIZE=4)      # cdiv(10, 4) = 3 programs
+```
+
+Program 0 owns offsets 0–3, program 1 owns 4–7, program 2 owns 8–11 with mask `[T, T, F, F]`:
+
+```text
+[0, 0, 0, 0, 1, 1, 1, 1, 2, 2]
+```
+
+
+---
+
+## 🔗 Our running example as one Triton kernel
+
+```python
+@triton.jit
+def fused_kernel(x_ptr, out_ptr, n_elements, BLOCK_SIZE: tl.constexpr):
+    pid = tl.program_id(axis=0)
+    offsets = pid * BLOCK_SIZE + tl.arange(0, BLOCK_SIZE)
+    mask = offsets < n_elements
+    x = tl.load(x_ptr + offsets, mask=mask)                   # read x once
+    z = x * 2.0 + 1.0
+    gelu = 0.5 * z * (1.0 + tl.erf(z * 0.7071067811865476))   # exact GELU, like PyTorch
+    sig = 1.0 / (1.0 + tl.exp(-x))
+    tl.store(out_ptr + offsets, gelu * sig, mask=mask)        # write y once
+```
+
+- Same fusion as `torch.compile`: **one load, one store**, the rest in registers
+- Max |error| against PyTorch: 1.2e-06, which is fp32 rounding
+- Inductor's own Triton code, on a GPU: `TORCH_LOGS=output_code python 01_compile_basics.py`
+
+
+---
+
+## 🧪 No GPU? Run Triton on the CPU
+
+```python
+import os
+os.environ["TRITON_INTERPRET"] = "1"     # must come before `import triton`
+import triton
+```
+
+- Kernels are "simulated by the interpreter using numpy equivalents"; `print()` works inside them
+- Good for learning and checking correctness; not for timing, since programs run one after another
+- `05` and `06` switch it on when there is no GPU; on a GPU they time with `triton.testing.do_bench`
+
+> ⚠️ Triton's README lists NVIDIA "Compute Capability 8.0+"; the T4 is 7.5. PyTorch allows 7.0+, and our kernels compiled for the T4 (`sm_75`) with Triton 3.9. fp32 and fp16 are fine; bf16 is not (Week 12).
+
+
+---
+## Where Triton fits
+
+| You want | Reach for |
+|---|---|
+| a faster PyTorch model, no new code | `torch.compile` (it writes Triton for you) |
+| one custom operation, still in Python | Triton |
+| full control of threads, shared memory and warps | CUDA C++ (Weeks 8–9) |
+
+All three still run **inside PyTorch**, on PyTorch tensors. At the end of the lecture we put every GPU tool of the course side by side on one kernel.
+
+The next section addresses a different requirement: using the model in another language, runtime, or deployment environment.
 
 
 ---
@@ -842,7 +1009,7 @@ Caching exchanges memory for less repeated computation. It does not make attenti
 
 ```python
 def forward(self, x, cache=None):
-    T = x.shape[2]       # number of new token positions in this call
+    T = x.shape[1]       # x: (B, T, D); T = new token positions in this call
     q, k, v = self.qkv(self.ln1(x)).split(D, dim=-1)   # x: the NEW token(s)
     ...
     if cache is not None:
@@ -1073,6 +1240,144 @@ Topics in the brief: weight quantisation · `torch.compile` · KV-cache size · 
 
 <!-- _class: lead -->
 
+# 🏁 One kernel, every GPU tool of the course
+
+
+---
+## The same expression, seven ways
+
+`y = gelu(2x + 1) * sigmoid(x)` on 16 M floats, with every GPU tool of the term:
+
+| Tool | Kernels | What you write | Met in |
+|---|---:|---|---|
+| eager PyTorch | 5 | library calls | Week 6 |
+| `torch.compile` | 1 | nothing: Inductor writes it | today |
+| CuPy arrays | 11 | NumPy-style expressions | Week 6 |
+| CuPy elementwise | 1 | C++ body for one element | new |
+| Numba CUDA | 1 | Python for one thread | Week 8 |
+| CUDA C++ | 1 | C++ for one thread | Week 8 |
+| Triton | 1 | Python for one block | today |
+
+> CuPy elementwise = `cp.ElementwiseKernel`; the CUDA C++ kernel runs through `cp.RawKernel`. Week 6 fused with `cp.fuse`.
+
+
+---
+
+## 🧭 "Which element is mine?" in each tool
+
+```python
+# CUDA C++: one thread -> one element
+int i = blockIdx.x * blockDim.x + threadIdx.x;      if (i < n) { ... }
+
+# Numba CUDA: one thread -> one element
+i = cuda.grid(1)                                    # if i < x.size: ...
+
+# Triton: one program -> one block of elements
+offsets = tl.program_id(0) * BLOCK_SIZE + tl.arange(0, BLOCK_SIZE)   # mask = offsets < n
+
+# CuPy ElementwiseKernel: you write only the body; CuPy writes the index and the launch
+cp.ElementwiseKernel("float32 x", "float32 y", "float z = 2.0f * x + 1.0f; y = ...;")
+
+# torch.compile: you write nothing; Inductor writes a Triton kernel like the one above
+```
+
+The maths is the same in all of them. What changes is **who computes the index**: you, or the tool.
+
+> All seven read the **same** GPU tensor without copying (DLPack). Full code: `week13/06_compare_backends.py`.
+
+
+---
+
+## ⚠️ A Numba detail that matters on a T4
+
+```python
+from numba import cuda, float32 as f32
+
+@cuda.jit
+def numba_kernel(x, out):
+    i = cuda.grid(1)
+    if i < x.size:
+        v = x[i]
+        z = f32(2.0) * v + f32(1.0)
+        out[i] = (f32(0.5) * z * (f32(1.0) + math.erf(z * f32(SQRT1_2)))
+                  / (f32(1.0) + math.exp(-v)))
+```
+
+- A Python literal such as `2.0` is a **float64**, so `2.0 * v` is computed in double precision
+- The T4 runs fp64 at 1/32 of its fp32 rate (Week 6 spec sheet)
+- We compiled both versions for the T4 (`sm_75`): with plain literals the PTX has **98** fp64 instructions, with `f32(...)` it has **none**
+
+
+---
+
+## 🧮 Predict before you measure: count the bytes
+
+Element-wise work is **memory-bound** (Weeks 6, 9). Bytes per element, fp32:
+
+| Eager kernel | Reads | Writes | Bytes |
+|---|---|---|---:|
+| `t1 = 2 * x` | x | t1 | 8 |
+| `t2 = t1 + 1` | t1 | t2 | 8 |
+| `t3 = gelu(t2)` | t2 | t3 | 8 |
+| `t4 = sigmoid(x)` | x | t4 | 8 |
+| `y = t3 * t4` | t3, t4 | y | 12 |
+| **eager total** | | | **44** |
+| **any fused kernel** | x | y | **8** |
+
+By the same count, CuPy's 11 NumPy-style kernels move **96** bytes per element.
+
+
+---
+
+## ⏱️ From bytes to milliseconds on a T4
+
+Our arithmetic, not a measurement: 16 M floats (≈ 16.8 million) at the T4's 320 GB/s.
+
+| Version | Bytes moved | Lower bound | Your T4 (ms) |
+|---|---:|---:|---:|
+| CuPy NumPy-style (11 kernels) | 1.61 GB | ≈ 5.0 ms | |
+| eager PyTorch (5 kernels) | 0.74 GB | ≈ 2.3 ms | |
+| any fused kernel (1 kernel) | 0.13 GB | ≈ 0.42 ms | |
+
+- Not compute: 40 FLOPs / 8 bytes = 5 FLOP/byte, below the T4 ridge of 8 TFLOP/s ÷ 320 GB/s = 25
+- Prediction: **the five fused versions land close together**, about 5× faster than eager
+- Real kernels reach less than 320 GB/s, so measured times will be higher
+
+
+---
+
+## ✅ What we could check without a GPU
+
+| Tool | Checked here | Result |
+|---|---|---|
+| `torch.compile` | run on the CPU | error 7.2e-07 |
+| Triton | CPU interpreter; built for `sm_75` | 7.2e-07; builds |
+| Numba CUDA | simulator; built for `sm_75` | 9.5e-07; no fp64 |
+| CUDA C++ | NVRTC for `compute_75` | builds |
+| CuPy elementwise | NVRTC for `compute_75` | builds |
+| CuPy arrays | not run (needs a GPU) | |
+
+- Errors against eager PyTorch on 4 096 floats; about 1e-6 is fp32 rounding
+- **Lab:** run `06_compare_backends.py` on a Colab T4 and fill in the ms column
+
+
+---
+
+## 🧭 Which tool when?
+
+- **Eager PyTorch** first, measured; then **`torch.compile`**: no new code, it fuses for you
+- **Triton**: one custom operation dominates and the compiler does not fuse it well
+- **CuPy**: NumPy-shaped scientific code, not a PyTorch model (`cp.fuse`, `ElementwiseKernel`)
+- **Numba CUDA**: per-thread control in Python; its simulator runs on a laptop
+- **CUDA C++**: full control (shared memory, warps, C++ libraries), the most code to maintain
+
+> 💡 On a memory-bound operation the tool changes **how much you write**, not how many bytes the GPU must move. Project 2, Track C asks this kind of question; `06_compare_backends.py` is a starting point.
+
+
+---
+
+<!-- _class: lead -->
+
 # 🧪 Lab
 
 
@@ -1094,6 +1399,22 @@ Topics in the brief: weight quantisation · `torch.compile` · KV-cache size · 
 
 ---
 
+## 🧪 Lab: one kernel, seven tools
+
+| Task | File |
+|---|---|
+| Triton: who does what, vector add, our fused kernel | `05_triton_kernels.py` |
+| **The same kernel in seven tools** | `06_compare_backends.py` |
+
+Both check correctness on a CPU (Triton interpreter, Numba simulator); timing needs a GPU.
+
+On Colab (Runtime → T4 GPU): `pip install cupy-cuda12x numba-cuda`, then run both scripts.
+
+**Predict first:** which tool is slowest, and how close do the five fused kernels come to each other?
+
+
+---
+
 ## 🧾 Answer sheet
 
 - `02_benchmark.py` on Colab (T4, `pip install onnxruntime-gpu`) and on your laptop: the full table for both models
@@ -1101,6 +1422,7 @@ Topics in the brief: weight quantisation · `torch.compile` · KV-cache size · 
 
 > *"For the ______ model at batch ______, ______ was ______× faster than eager, because ______."*
 
+- `06_compare_backends.py` on the T4: fill in the ms column of the bytes-to-milliseconds slide. What fraction of 320 GB/s does your fastest kernel reach?
 - `03_kv_cache.py --new 960`: how does ms per token grow without the cache?
 - From the KV table: how many 2 048-token users fit in the KV cache of Llama-3-8B on a 24 GB GPU after 16 GB of fp16 weights?
 - Report Python, PyTorch, ONNX Runtime versions and GPU / CPU model
@@ -1112,6 +1434,7 @@ Topics in the brief: weight quantisation · `torch.compile` · KV-cache size · 
 
 - 🧠 Inference = forward only; `model.eval()` + `torch.inference_mode()`
 - ⚙️ `torch.compile`: Dynamo captures, Inductor **fuses**; mind **graph breaks** and **recompiles**
+- 🔱 Triton: write one **block**'s work in Python; fused kernels all move the same bytes
 - 📦 ONNX is a portable model file; ONNX Runtime executes it through providers; TensorRT builds a hardware-specific optimised engine
 - 📏 Gains depend on the model: small ops fuse well, big matmuls are already fast
 - 💬 LLM decode is **memory-bound**: batch users together
@@ -1128,6 +1451,7 @@ Topics in the brief: weight quantisation · `torch.compile` · KV-cache size · 
 | Week 2: vectorise, BLAS | Inductor's SIMD loop; matmuls already optimal |
 | Week 3–4: threads, OS ideas | OpenMP in the generated code; PagedAttention = virtual memory |
 | Week 6, 9: memory-bound, roofline | fusion; decode reads every weight per token |
+| Week 6, 8: CuPy, Numba, CUDA C++ | one kernel in seven tools, next to Triton |
 | Week 10: overlap, idle GPU | continuous batching fills empty slots |
 | Week 11–12: memory bill, int8 | KV cache bill; quantised serving |
 
@@ -1142,10 +1466,17 @@ Topics in the brief: weight quantisation · `torch.compile` · KV-cache size · 
 | Eager execution | Running Python/PyTorch operations as they are encountered |
 | Kernel | Concrete CPU/GPU routine implementing an operation |
 | Fusion | Combining operations to reduce launches and memory traffic |
+| Triton program | One kernel instance (`tl.program_id`) that works on a block of elements |
 | Graph break | Point where Dynamo stops capturing and returns to normal Python |
 | ONNX | Open standard file format for model graphs and weights |
 | ONNX Runtime | Engine that executes ONNX models |
 | Execution provider | Hardware/backend implementation used by ONNX Runtime |
+
+---
+## Compact glossary (continued)
+
+| Term | Meaning in this lecture |
+|---|---|
 | Opset | Versioned specification of ONNX operators |
 | TensorRT engine | NVIDIA-targeted optimised executable inference plan |
 | Prefill / decode | Prompt-processing / token-by-token generation phases |
@@ -1158,6 +1489,14 @@ Topics in the brief: weight quantisation · `torch.compile` · KV-cache size · 
 ## 📚 References
 
 - PyTorch: [Introduction to torch.compile](https://docs.pytorch.org/tutorials/intermediate/torch_compile_tutorial.html) · [`torch.compile` API](https://docs.pytorch.org/docs/stable/generated/torch.compile.html)
+- Triton: [Introduction](https://triton-lang.org/main/programming-guide/chapter-1/introduction.html) · [Vector Addition tutorial](https://triton-lang.org/main/getting-started/tutorials/01-vector-add.html) · [Debugging and the interpreter](https://triton-lang.org/main/programming-guide/chapter-3/debugging.html) · Tillet, Kung, Cox, *Triton: an intermediate language and compiler for tiled neural network computations* (MAPL 2019)
+- CuPy: [User-defined kernels](https://docs.cupy.dev/en/stable/user_guide/kernel.html) (`ElementwiseKernel`, `RawKernel`)
+
+
+---
+
+## 📚 References (continued)
+
 - PyTorch: [Export a PyTorch model to ONNX](https://docs.pytorch.org/tutorials/beginner/onnx/export_simple_model_to_onnx_tutorial.html) · [ONNX introduction](https://onnx.ai/onnx/intro/) · [ONNX Runtime docs](https://onnxruntime.ai/docs/) · [execution providers](https://onnxruntime.ai/docs/execution-providers/)
 - NVIDIA: [TensorRT Quick Start Guide](https://docs.nvidia.com/deeplearning/tensorrt/latest/getting-started/quick-start-guide.html)
 - Kwon et al., [vLLM: Easy, Fast, and Cheap LLM Serving with PagedAttention](https://vllm.ai/blog/2023-06-20-vllm) (blog, 2023) · [vLLM docs](https://docs.vllm.ai/)
