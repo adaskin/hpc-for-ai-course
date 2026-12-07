@@ -44,8 +44,8 @@ Week 8      writing kernels               indexing, bounds, launches, transfers
 Week 9      making kernels FAST           memory hierarchy, tiling, profiling
 Week 10     feeding the GPU               DataLoader pipelines
 Week 11     many GPUs, data parallel      DDP, all-reduce, FSDP     ← TODAY
-Week 12     many GPUs, big models         pipeline / tensor parallelism, DeepSpeed
-Week 13+    precision, deployment         AMP, quantisation, torch.compile
+Week 12     big models, small numbers     pipeline / tensor parallel, ZeRO, AMP, INT8
+Week 13     fast inference                torch.compile, ONNX, KV cache, vLLM
 ```
 
 > 🤝 One GPU is not enough when the job is too slow, or the model is too big.
