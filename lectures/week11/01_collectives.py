@@ -30,13 +30,13 @@ def worker(rank, ws):
 
     t = x.clone()
     dist.reduce(t, dst=0, op=dist.ReduceOp.SUM)
-    # rank 0: [60, 66, 72, 78]   (the sum of the four ranks)
+    # rank 0: [60, 64, 68, 72]   (the sum of the four ranks)
     # rank 1-3: undefined (the other ranks don't get the result)
     rows["reduce(dst=0, SUM)"] = t.tolist() if rank == 0 else "(other ranks: not defined)"
 
     t = x.clone()
     dist.all_reduce(t, op=dist.ReduceOp.SUM)
-    # rank 0-3: [60, 66, 72, 78]   (the sum of the four ranks), 
+    # rank 0-3: [60, 64, 68, 72]   (the sum of the four ranks), 
     # the results are everywhere
     rows["all_reduce(SUM)"] = t.tolist()
 
@@ -47,11 +47,11 @@ def worker(rank, ws):
 
     out = torch.empty(1)
     dist.reduce_scatter_tensor(out, x, op=dist.ReduceOp.SUM)
-    # rank 0: [60]   (the sum of the four ranks), 
-    # rank 1: [66]   (the sum of the four ranks), 
-    # rank 2: [68]   (the sum of the four ranks), 
-    # rank 3: [72]   (the sum of the four ranks), 
-    # the results are everywhere
+    # rank 0: [60]   (slice 0 of the sum of the four ranks)
+    # rank 1: [64]   (slice 1 of the sum)
+    # rank 2: [68]   (slice 2 of the sum)
+    # rank 3: [72]   (slice 3 of the sum)
+    # each rank keeps only its own slice of the result
     rows["reduce_scatter(SUM)"] = out.tolist()
 
     everything = [None] * ws
