@@ -30,6 +30,7 @@ AI Engineering M.Sc. – Fall 2026
 
 Ammar Daşkın
 
+
 ---
 
 ## 🗺️ Where we are
@@ -50,6 +51,20 @@ Week 14–15  project presentations
 
 > 🚀 Training happens once. **Inference runs every time a user asks.**
 
+
+---
+## Learning goals and the road through the lecture
+
+By the end, you should be able to explain and test five different ideas:
+
+1. **Run the existing PyTorch model efficiently:** `eval`, inference mode, and `torch.compile`.
+2. **Move a model to another runtime:** what an ONNX file contains, and why export needs an example input.
+3. **Optimise for specific NVIDIA hardware:** how TensorRT differs from ONNX and ONNX Runtime.
+4. **Generate text efficiently:** prefill, decode, and the KV cache.
+5. **Serve many users:** continuous batching and PagedAttention.
+
+These are not five interchangeable buttons. Each solves a different bottleneck, so we will always ask: **what problem does this tool solve, what does it change, and how do we measure whether it helped?**
+
 ---
 
 ## 🔁 Last week: big models, small numbers
@@ -66,6 +81,7 @@ Week 14–15  project presentations
 - 🫧 Pipeline bubble $\frac{P-1}{M+P-1}$ · ✂️ tensor parallel needs NVLink
 - 🗜️ INT8 was **4× smaller** always, but **faster only with `torch.compile`**: today we see why
 
+
 ---
 
 ## 🤔 Last week's question: the idle chatbot
@@ -81,6 +97,7 @@ One user, a 0.5 B-parameter model in fp16 on a T4, generating one token:
 
 > 📐 Our arithmetic with T4 data-sheet numbers; the KV cache adds more bytes (later today).
 
+
 ---
 
 ## 🐢 So the chatbot is memory-bound
@@ -91,10 +108,32 @@ One user, a 0.5 B-parameter model in fp16 on a T4, generating one token:
 
 ```text
  batch 1:   read 1 GB of weights  ->  1 token        3 ms per token
- batch 32:  read 1 GB of weights  ->  32 tokens      about 32x the tokens per second
+ batch 32:  read 1 GB of weights  ->  32 tokens      up to about 32x, ideally
 ```
 
-> 🔗 This is why serving systems batch, and why INT8 (fewer bytes) speeds up generation.
+> 🔗 This is why serving systems batch, and why INT8 (fewer bytes) can speed up generation. The batch-32 figure is an idealised memory-bound estimate; compute, attention, scheduling, and communication reduce the real gain.
+
+
+---
+## One model, four different questions
+
+```text
+Can PyTorch execute this model with less overhead?
+    -> torch.compile
+
+Must the model run without a PyTorch Python application?
+    -> export to ONNX, then execute with ONNX Runtime
+
+Do I need an NVIDIA-specific optimised engine?
+    -> TensorRT, possibly using the same ONNX file as input
+
+Am I serving an autoregressive LLM to many users?
+    -> KV cache, continuous batching, PagedAttention, vLLM
+```
+
+A system can combine these answers. For example, ONNX Runtime can use TensorRT as an execution provider, and vLLM can use compilation and quantisation internally.
+
+**Important:** exporting a model and serving a model are different tasks. Export produces a model artefact; serving manages requests, memory, scheduling, and responses.
 
 ---
 
@@ -108,8 +147,26 @@ One user, a 0.5 B-parameter model in fp16 on a T4, generating one token:
 | goal | samples per second | **latency** (and cost per request) |
 | numbers | bf16 / fp16 | fp16, **int8**, int4 |
 
-- 📏 Report **median and p95 latency**, and throughput
-- 💬 For LLMs: **TTFT** (time to first token) and **TPOT** (time per output token)
+- 📏 Report **median and p95 latency**, and throughput; the next slide defines these metrics
+- 💬 For LLMs also report **TTFT** (time to first token) and **TPOT** (time per output token)
+
+
+---
+## Metrics: what exactly are we measuring?
+
+| Metric | Student-friendly definition |
+|---|---|
+| **Latency** | Time from submitting one request to receiving its result |
+| **Median latency** | The middle measured latency; half of calls are faster |
+| **p95 latency** | 95% of calls finish within this time; it exposes slow tail cases |
+| **Throughput** | Work completed per second: samples/s, requests/s, or tokens/s |
+| **TTFT** | Time to first token: request submission to the first generated token |
+| **TPOT** | Time per output token after generation has started |
+| **First-call time** | Includes one-time work such as compilation or engine initialisation |
+| **Steady-state time** | Measured after warm-up, when one-time setup is excluded |
+
+Lower latency and higher throughput are related but not identical. A server can improve total throughput by batching while an individual request waits longer.
+
 
 ---
 
@@ -125,11 +182,31 @@ with torch.inference_mode():        # no autograd graph: less memory, less overh
 - `torch.inference_mode()` is a stricter, faster `torch.no_grad()`
 - 🧪 Every benchmark today uses both
 
+
+
 ---
 
 <!-- _class: lead -->
 
 # ⚙️ torch.compile
+
+
+---
+## Before compiling: eager mode, graphs, and kernels
+
+PyTorch's usual **eager mode** executes Python statements one by one:
+
+```python
+y = torch.gelu(2 * x + 1) * torch.sigmoid(x)
+```
+
+Conceptually, this performs five operations: multiply, add, GELU, sigmoid, multiply.
+
+A **kernel** is the concrete function that performs one operation on the CPU or GPU. Each kernel may read inputs from memory and write an output back to memory.
+
+A **computation graph** records operations and their data dependencies. If the runtime can see several operations together, it may **fuse** them: execute the whole expression in one kernel and keep intermediate values in registers.
+
+`torch.compile` tries to obtain larger graphs and generate efficient kernels. It does not remove the mathematical operations or reduce the model's parameter count.
 
 ---
 
@@ -139,21 +216,29 @@ with torch.inference_mode():        # no autograd graph: less memory, less overh
 
 > Element-wise ops are memory-bound (Week 9): fewer trips to memory = faster.
 
+
 ---
+## What `torch.compile` actually does
 
-## 📊 Our numbers (`01_compile_basics.py`)
+`torch.compile` is a **just-in-time compiler** for PyTorch programs. “Just in time” means compilation happens when representative inputs first execute, rather than when you write the function.
 
-`y = gelu(2x + 1) * sigmoid(x)` on 4 M floats (16 MB), 4 CPU threads:
+```text
+Python function / module
+        |
+        v
+Dynamo: capture supported PyTorch operations as graphs
+        |
+        v
+Inductor: optimise and generate machine-specific code
+        |
+        +--> CPU: generated C++/OpenMP-style loops
+        +--> GPU: generated Triton and other GPU kernels
+```
 
-| | ms per call |
-|---|---:|
-| eager (5 kernels) | 14.2 |
-| `torch.compile` (1 fused loop) | **1.7** (8.5×) |
-| first compiled call (includes compiling) | 880 |
+You keep the same model and call it with tensors. The first invocation may be slow because the runtime is capturing, optimising, and compiling.
 
-- Tutorial: "`torch.compile` takes extra time to compile the model on the first few executions"
-- Tutorial: "Speedup mainly comes from reducing Python overhead and GPU read/writes"
-- ⏱️ Compile once, then serve millions of requests: the first call does not matter, **if** nothing recompiles
+The generated code is cached and reused only while its assumptions—such as device, dtype, control flow, and compatible shapes—remain valid.
+
 
 ---
 
@@ -175,13 +260,32 @@ mod2 = torch.compile(mod2)          # a module, wrapped
 
 > From the official *Introduction to torch.compile* tutorial.
 
+
+---
+
+## 📊 Our numbers (`01_compile_basics.py`)
+
+`y = gelu(2x + 1) * sigmoid(x)` on 4 M floats (16 MB), 4 CPU threads:
+
+| | ms per call |
+|---|---:|
+| eager (5 kernels) | 14.2 |
+| `torch.compile` (1 fused loop) | **1.7** (8.5×) |
+| first compiled call (includes compiling) | 880 |
+
+- Tutorial: "`torch.compile` takes extra time to compile the model on the first few executions"
+- Tutorial: "Speedup mainly comes from reducing Python overhead and GPU read/writes"
+- ⏱️ Compilation is a **warm-up cost**, not steady-state inference time. It can be acceptable for a long-running service **if** nothing recompiles; it matters for short scripts or cold starts
+
+
 ---
 
 ## 🖼️ What happens inside
 
 ![h:430](img/w13-compile-stack.svg)
 
-> "tracing through your Python code, looking for PyTorch operations" (tutorial). Inductor's targets from the `torch.compile` docstring and our generated code.
+> **Dynamo** captures PyTorch operations from Python into graphs. **Inductor** lowers those graphs to generated CPU code or, on supported GPUs, Triton kernels. **Triton** is a Python-based language for writing GPU kernels; you do not need to write Triton yourself here.
+
 
 ---
 
@@ -206,6 +310,7 @@ extern "C"  void  kernel(const float* in_ptr0, float* out_ptr0)
 
 > Printed by `01_compile_basics.py` with `torch._inductor.utils.run_and_get_code` (shortened).
 
+
 ---
 
 ## 🧱 Graph breaks
@@ -222,15 +327,17 @@ torch._dynamo.explain(g)(torch.randn(10))   # graphs: 2, breaks: 1
 
 - Dynamo handles unsupported Python "by interrupting compilation, running the unsupported code" in plain Python
 - Each break = smaller graphs = less fusion, more overhead
+- A GPU tensor converted to a Python Boolean can also force a host synchronisation, so data-dependent branches may cost more than compilation overhead alone
 - 🔎 See them: `torch._logging.set_logs(graph_breaks=True)` or `TORCH_LOGS=graph_breaks`
 
 > Quotes from the *Introduction to torch.compile* tutorial.
+
 
 ---
 
 ## 🔁 Recompilation
 
-New input shape → new compile? `01_compile_basics.py`, counting Dynamo's graphs:
+New input shape → new compile? One observed run from `01_compile_basics.py`, counting Dynamo's graphs (behaviour depends on PyTorch version and dynamic-shape settings):
 
 | Input size | Time | Graphs compiled |
 |---:|---:|---|
@@ -239,9 +346,10 @@ New input shape → new compile? `01_compile_basics.py`, counting Dynamo's graph
 | 2000 | 62 ms | 2 (new: size becomes **symbolic**) |
 | 3000, 4000 | 0.1 ms | 2 (reused) |
 
-- ⚠️ Shapes that change in other ways (new dtype, new branch) compile again
+- ⚠️ A new dtype, device, control-flow path, or unsupported shape pattern can trigger another compilation
 - Serving tip: **pad requests to a few fixed sizes**, or warm up every size before going live
 - Tutorial troubleshooting: "Is your code recompiling excessively?"
+
 
 ---
 
@@ -257,16 +365,114 @@ torch.compile(model, mode="reduce-overhead")
 | `"reduce-overhead"` | "reduces the overhead of python with CUDA graphs, useful for small batches" |
 | `"max-autotune"` | Triton or template matmuls, autotuned; CUDA graphs on GPU |
 
-- 📦 **CUDA graphs**: record the whole sequence of kernel launches once, replay it with one call
+- 📦 **CUDA graphs**: record a sequence of GPU kernel launches once, then replay it with less CPU launch overhead
+- CUDA graphs are most effective with stable execution patterns; changing shapes and dynamic control flow can limit their use
 - Good for batch-1 inference, where launch overhead dominates
 
 > From the `torch.compile` docstring in PyTorch 2.15.
+
+
+---
+## When compilation helps—and when it does not
+
+Compilation is most promising when the model has:
+
+- many small element-wise operations that can be fused;
+- significant Python or kernel-launch overhead;
+- repeated calls with stable shapes, dtypes, and control flow.
+
+It may help little when:
+
+- almost all time is already inside a large optimised BLAS or cuDNN operation;
+- every call follows a different Python branch or unsupported operation;
+- the program runs only once, so compilation cost dominates;
+- graph breaks leave only tiny compiled regions.
+
+Before moving on, check three measurements separately: **first-call time, warmed-up latency, and number of compilations**.
+
+`torch.compile` still runs within PyTorch. The next section addresses a different requirement: using the model in another language, runtime, or deployment environment.
+
 
 ---
 
 <!-- _class: lead -->
 
-# 📦 Leaving Python: ONNX and TensorRT
+# 📦 A portable model: ONNX
+
+
+---
+## Why would we export a model at all?
+
+A trained PyTorch model normally needs PyTorch and a compatible Python environment. That is convenient for research, but deployment can have different constraints:
+
+- the application is written in C++, C#, Java, or JavaScript;
+- the target is a mobile device, web browser, or edge device;
+- the production environment should not install the full training stack;
+- a hardware vendor provides its own optimised inference runtime;
+- a standard model artefact must move between teams and tools.
+
+Exporting creates a **deployment artefact** from the trained model.
+
+ONNX is one common artefact format. It addresses portability and interoperability; it does **not** automatically guarantee a speed-up. Performance still depends on the runtime, hardware, supported operators, and graph optimisations.
+
+
+---
+## What is ONNX?
+
+**ONNX** stands for **Open Neural Network Exchange**.
+
+It is an **open standard for representing a machine-learning model**, not a Python library that trains the model and not a hardware accelerator.
+
+An ONNX model describes:
+
+- a graph of operators such as convolution, matrix multiplication, and ReLU;
+- named inputs and outputs, with data types and shape information;
+- tensors flowing between graph nodes;
+- learned weights, usually stored as graph initialisers or external tensor data;
+- metadata such as the ONNX operator-set version.
+
+Think of the `.onnx` file as a **portable model description plus its learned parameters**. Something still has to execute that description.
+
+
+---
+## ONNX is a file format—not an execution engine
+
+This distinction prevents three common misunderstandings:
+
+| Statement | Correct view |
+|---|---|
+| “ONNX runs my model.” | An engine such as **ONNX Runtime** executes the graph. |
+| “ONNX is always faster than PyTorch.” | The same model may be faster, slower, or unchanged; benchmark it. |
+| “Exporting changes the learning algorithm.” | Export captures the trained inference computation; it does not retrain the model. |
+| “An ONNX file works everywhere without checks.” | The runtime must support the model's operators, opset, shapes, and data types. |
+| “I no longer need to validate outputs.” | Always compare exported outputs with the original model on representative inputs. |
+
+The original model remains useful as the correctness reference. Keep the export script and dependency versions with the generated file.
+
+
+---
+## ONNX, ONNX Runtime, and TensorRT are different layers
+
+```text
+ONNX
+  an open model format: graph + weights + interface metadata
+          |
+          v
+ONNX Runtime
+  an inference engine that loads and executes an ONNX model
+          |
+          v
+Execution providers
+  backends such as CPU, CUDA, TensorRT, OpenVINO, CoreML, DirectML
+          |
+          v
+Hardware
+  CPU, NVIDIA GPU, Intel accelerator, Apple device, ...
+```
+
+**TensorRT** is NVIDIA's optimisation and runtime toolkit. It can consume ONNX, select kernels and precision, and build an optimised **engine** for a target environment.
+
+So “ONNX vs TensorRT” is usually the wrong comparison. A common path is **PyTorch -> ONNX -> ONNX Runtime with TensorRT provider**.
 
 ---
 
@@ -274,26 +480,89 @@ torch.compile(model, mode="reduce-overhead")
 
 ![h:440](img/w13-export-paths.svg)
 
----
 
-## 📤 Export to ONNX, run with ONNX Runtime
+---
+## The export workflow, before looking at the code
+
+1. Put the model in evaluation mode with `model.eval()`.
+2. Create an **example input** with the correct device, dtype, and shape.
+3. Call the exporter. It executes or captures the model to discover the operator graph.
+4. Mark dimensions that should vary—often the batch dimension—as dynamic.
+5. Save the `.onnx` file.
+6. Load it in the target runtime and inspect input/output names.
+7. Compare outputs with PyTorch, then benchmark with representative inputs.
+
+The example input is not training data and is not stored as the model's only allowed input forever. It tells the exporter what a valid invocation looks like.
+
+Fixed shapes are easiest to optimise. Dynamic shapes are more flexible but can restrict some optimisations or require extra runtime work.
+
+
+---
+## Export PyTorch to ONNX
 
 ```python
-onnx_program = torch.onnx.export(torch_model, example_inputs, dynamo=True)
-onnx_program.save("image_classifier_model.onnx")
+import torch
 
-ort_session = onnxruntime.InferenceSession(
-    "./image_classifier_model.onnx", providers=["CPUExecutionProvider"])
-onnxruntime_outputs = ort_session.run(None, onnxruntime_input)[0]
+model = make_cnn().eval()                  # defined in week13/02_benchmark.py
+example = torch.randn(2, 3, 32, 32)        # batch, channels, height, width
+batch_dim = torch.export.Dim("batch")     # this dimension may change
 
-torch.testing.assert_close(torch_output, torch.tensor(onnxruntime_output))   # always check!
+onnx_program = torch.onnx.export(
+    model,
+    (example,),                            # a tuple of positional model inputs
+    dynamo=True,                           # use PyTorch's Dynamo-based exporter
+    dynamic_shapes=({0: batch_dim},),
+)
+onnx_program.save("cnn.onnx")
 ```
 
-- "ONNX is a flexible open standard format for representing machine learning models"
-- The `.onnx` file runs **without PyTorch**: C++, C#, Java, JavaScript, mobile
-- `pip install onnx onnxscript onnxruntime`
+- `(example,)` is a one-element tuple because this model has one input.
+- `dynamo=True` selects the exporter; you do **not** need to call `torch.compile` first.
+- The file represents the model. It has not been executed on a user's request yet.
 
-> From the official *Export a PyTorch model to ONNX* tutorial (abridged).
+
+---
+## Execute the file with ONNX Runtime
+
+```python
+import onnxruntime as ort
+
+session = ort.InferenceSession(
+    "cnn.onnx", providers=["CPUExecutionProvider"]
+)
+input_name = session.get_inputs()[0].name  # read the interface from the file
+
+x = torch.randn(1, 3, 32, 32)              # dynamic batch is now 1
+y_ort = session.run(None, {input_name: x.numpy()})[0]
+
+with torch.inference_mode():
+    y_torch = model(x)
+torch.testing.assert_close(
+    torch.from_numpy(y_ort), y_torch, rtol=1e-4, atol=1e-4
+)
+```
+
+`InferenceSession` loads and prepares the graph. `run` accepts NumPy arrays keyed by ONNX input names; `None` requests all outputs.
+
+For a GPU, use a compatible ONNX Runtime build, place the original model and example input correctly for export, and select the CUDA or TensorRT provider.
+
+
+---
+## Opsets, dynamic shapes, and exporter limitations
+
+An **opset** is a versioned specification of ONNX operators and their behaviour. A model exported with a newer opset may require a runtime that supports that version. Usually you choose a supported default rather than changing it arbitrarily.
+
+A **dynamic shape** marks a dimension that can vary between calls:
+
+```text
+fixed export:   input = [2, 3, 32, 32]
+dynamic batch:  input = [batch, 3, 32, 32]
+```
+
+Dynamic batch does not make every dimension dynamic; height, width, and channels remain fixed here.
+
+Export can become difficult when Python control flow depends on tensor values, custom operators have no ONNX equivalent, or shapes change in unsupported ways. Possible remedies include simplifying control flow, writing a custom runtime operator, keeping part of the application in the original framework, or choosing another export path.
+
 
 ---
 
@@ -304,12 +573,39 @@ providers = ["TensorrtExecutionProvider", "CUDAExecutionProvider", "CPUExecution
 session = onnxruntime.InferenceSession("model.onnx", providers=providers)
 ```
 
-- The list is a **priority order**: each part of the graph goes to the first provider that supports it
+- An **execution provider** is the backend that executes supported graph nodes on particular hardware
+- The list is a **priority order**: each supported part of the graph goes to the first provider that can handle it; unsupported nodes may fall back to another provider
 - Same file, different hardware: CPU, CUDA, TensorRT, OpenVINO (Intel), CoreML (Apple), DirectML (Windows)
 - GPU: `pip install onnxruntime-gpu`
-- `session.get_providers()` shows what is really in use
+- `session.get_providers()` reports the session's provider order; inspect logs as well when you need to confirm that a particular node did not fall back to CPU
 
 > Provider names from the ONNX Runtime documentation; our runs used only `CPUExecutionProvider`.
+
+
+---
+## A provider list is not proof of full GPU execution
+
+```python
+providers = [
+    "TensorrtExecutionProvider",
+    "CUDAExecutionProvider",
+    "CPUExecutionProvider",
+]
+```
+
+If a node is unsupported by TensorRT, ONNX Runtime may place it on CUDA or CPU. The model can still be correct, but transfers and fallback kernels can erase the expected speed-up.
+
+Check all of the following:
+
+- installed package and available providers;
+- session provider priority and runtime logs;
+- operator compatibility and opset;
+- numerical agreement with the original model;
+- end-to-end latency, including host–device transfers;
+- the shapes and batch sizes used in production.
+
+**Deployment optimisation is an experiment, not a file-extension change.**
+
 
 ---
 
@@ -318,15 +614,70 @@ session = onnxruntime.InferenceSession("model.onnx", providers=providers)
 - "an SDK that takes a trained deep learning model and turns it into a fast, GPU-specific program"
 - "The builder picks the fastest available GPU kernel ... for each layer in your network"; you **select a precision** (fp16, int8, ...)
 - Ways in: from ONNX ("using the TensorRT API or `trtexec`"), **Torch-TensorRT** ("model conversion and a high-level runtime API"), or ONNX Runtime's TensorRT provider
-- ⚠️ The engine is built for **one GPU model**: rebuild for a different GPU
+- A TensorRT **engine** is the optimised, executable plan built from a model; it is not the portable ONNX file
+- ⚠️ Engines are tied to a target environment and build configuration. GPU architecture, TensorRT/CUDA versions, precision, and shape profiles can require a rebuild
+- For variable input shapes, configure optimisation profiles and benchmark every expected shape range
 
 > Quotes from the TensorRT *Quick Start Guide*. Not run here (no GPU).
+
+
+---
+## Why add TensorRT after ONNX?
+
+ONNX Runtime provides a portable execution layer. TensorRT adds aggressive NVIDIA-specific optimisation.
+
+The builder can inspect the graph and target GPU, choose kernels, fuse operations, and select supported lower-precision execution. The resulting engine is then loaded for inference.
+
+```text
+portable ONNX model + target GPU + precision + shape profiles
+                         |
+                         v
+                 TensorRT build step
+                         |
+                         v
+                optimised engine file
+```
+
+Use TensorRT when its measured end-to-end benefit justifies a more hardware-specific build and deployment process. Do not use it merely because the model is already in ONNX format.
+
+
+---
+## Choose a runtime from the requirement
+
+| Requirement | Reasonable first experiment |
+|---|---|
+| Keep the current PyTorch application | Eager baseline, then `torch.compile` |
+| Run on CPU or across several languages | ONNX + ONNX Runtime |
+| Use an NVIDIA GPU with a supported graph | ONNX Runtime CUDA provider |
+| Need NVIDIA-specific graph/precision optimisation | TensorRT directly or through ONNX Runtime |
+| Frequently changing research code | Keep eager/compile until export stabilises |
+| Unsupported custom operators | Simplify/export custom operators, or keep a hybrid application |
+
+For every option, keep the same evaluation data and correctness check. A fast runtime that calls the wrong operators or silently falls back is not a successful optimisation.
 
 ---
 
 <!-- _class: lead -->
 
 # 🧪 The benchmark: eager vs compile vs ONNX
+
+
+---
+## A fair benchmark: keep everything else fixed
+
+To compare eager, compiled, and ONNX execution:
+
+1. Use the **same trained weights**, input tensors, batch sizes, device, and precision.
+2. Call `eval()` and disable gradient recording for every PyTorch path.
+3. Warm up each runtime; report compilation/export separately from steady-state latency.
+4. On a GPU, synchronise around timing so asynchronous work is actually complete.
+5. Repeat enough calls; report median and tail latency, not only the fastest call.
+6. Fix and report CPU thread counts where relevant.
+7. Compare outputs with an explicit numerical tolerance.
+8. Record hardware and software versions.
+
+The lab's first-call column and median column answer different questions. Do not mix them when calculating speed-up.
+
 
 ---
 
@@ -341,6 +692,10 @@ def eager(x):
 
 compiled_model = torch.compile(model)
 
+def compiled(x):
+    with torch.inference_mode():
+        return compiled_model(x)
+
 onnx_program = torch.onnx.export(model, (example,), dynamo=True,
                                  dynamic_shapes=({0: torch.export.Dim("batch")},))
 onnx_program.save(path)
@@ -349,7 +704,10 @@ onnxrt = lambda x: session.run(None, {in_name: x.numpy()})[0]
 ```
 
 - `Dim("batch")`: one ONNX file for **any** batch size
+- `session.run(None, ...)` requests all model outputs; the dictionary key must match the ONNX input name
 - Timing: warm up, then the **median** of 50 calls; outputs checked with `assert_close`
+- The full script also selects input names and devices; this slide shows only the central calls
+
 
 ---
 
@@ -366,8 +724,10 @@ onnxrt = lambda x: session.run(None, {in_name: x.numpy()})[0]
 | 64 | `torch.compile` | 0.20 s | 7.3 ms | 8 780 | 2.9× |
 | 64 | ONNX Runtime | 0.01 s | **4.9 ms** | 12 936 | **4.3×** |
 
-- All three outputs agree (`rtol = atol = 1e-4`)
+- All three outputs agree within `rtol = atol = 1e-4`; this is a numerical tolerance, not bit-for-bit equality
+- These are CPU results on one shared container. Do not assume the same ranking on a GPU
 - ONNX export took 1.5 s; the file is 2.1 MB
+
 
 ---
 
@@ -384,11 +744,35 @@ onnxrt = lambda x: session.run(None, {in_name: x.numpy()})[0]
 
 > One run each on a shared container (`--model mlp` for this table): numbers move by 10–30% between runs.
 
+
 ---
 
 <!-- _class: lead -->
 
 # 💬 Serving LLMs
+
+
+---
+## From one forward pass to a generated sequence
+
+The CNN and MLP benchmarks produce an output in one model call. An autoregressive language model is different:
+
+```text
+prompt tokens
+    -> model -> token 1
+    -> model -> token 2
+    -> model -> token 3
+    -> ... until an end condition
+```
+
+Each new token depends on the sequence before it. Naively recomputing the whole prefix for every token repeats work.
+
+LLM serving therefore introduces two questions that did not appear in the CNN benchmark:
+
+1. How do we reuse earlier attention computations? **KV cache.**
+2. How do we keep GPUs busy when requests arrive and finish at different times? **Continuous batching.**
+
+First we separate the two phases of generation: prefill and decode.
 
 ---
 
@@ -396,8 +780,30 @@ onnxrt = lambda x: session.run(None, {in_name: x.numpy()})[0]
 
 ![h:370](img/w13-prefill-decode.svg)
 
-- **Prefill**: the prompt's tokens in one big pass: compute-bound, sets **TTFT**
-- **Decode**: one token per step, all weights read each step: memory-bound, sets **TPOT**
+- **Prefill**: process the prompt's tokens, build the initial KV cache, and produce the first new token; usually compute-bound and closely related to **TTFT**
+- **Decode**: each iteration uses the latest token and the cache to produce one more token; usually memory-bandwidth-bound and closely related to **TPOT**
+- A request alternates no further: it has one prefill phase followed by many decode iterations
+
+
+---
+## Attention vocabulary: query, key, and value
+
+For each token position, a transformer attention layer constructs three vectors:
+
+- **Query (Q):** what the current token is looking for.
+- **Key (K):** what each earlier token can be matched against.
+- **Value (V):** the information copied from an earlier token when attention selects it.
+
+At a high level:
+
+```text
+attention scores = compare current Q with earlier K vectors
+output           = weighted mixture of earlier V vectors
+```
+
+When generation advances by one token, earlier tokens have not changed. Their K and V vectors for a given layer can therefore be reused instead of recomputed.
+
+The **KV cache** stores these per-layer K and V tensors for the sequence. Queries still need to be computed for the new token.
 
 ---
 
@@ -408,12 +814,35 @@ onnxrt = lambda x: session.run(None, {in_name: x.numpy()})[0]
 - Attention for the new token needs the **keys and values of every earlier token**
 - They do not change: compute them once, **keep them**
 
+
+---
+## Why caching avoids repeated work
+
+Suppose the prompt is `A B C`, and generation produces `D`, then `E`.
+
+```text
+Without a cache:
+  produce D: process A B C
+  produce E: process A B C D       <- A B C are recomputed
+
+With a KV cache:
+  prefill:   process A B C, save K/V for A B C
+  produce D: use prompt computation and saved K/V
+  produce E: process only D, append its K/V, attend to A B C D
+```
+
+The exact implementation processes the first output token at the end of prefill, but the principle is the same: **each earlier token's K/V is computed once per layer**.
+
+Caching exchanges memory for less repeated computation. It does not make attention free: a new query still reads an increasingly long cache.
+
+
 ---
 
 ## 🛠️ A KV cache in four lines
 
 ```python
 def forward(self, x, cache=None):
+    T = x.shape[2]       # number of new token positions in this call
     q, k, v = self.qkv(self.ln1(x)).split(D, dim=-1)   # x: the NEW token(s)
     ...
     if cache is not None:
@@ -426,8 +855,10 @@ def forward(self, x, cache=None):
 
 - Prefill: run the whole prompt once, filling the cache
 - Decode: feed **one token**, attend to the cache
+- This is an abridged cache excerpt: the full script reshapes Q/K/V into heads, finishes the transformer block, and returns the cache
 
 > Full tiny decoder: `week13/03_kv_cache.py`
+
 
 ---
 
@@ -444,11 +875,34 @@ Tiny decoder (3.9 M parameters, 4 layers), prompt 32, 480 new tokens, CPU:
 - ✅ **Same tokens** with and without the cache (greedy decoding)
 - Total: 3.8 s → 0.39 s (**9.8×**); without the cache the cost per token **grows with t**
 
+
+---
+## KV-cache memory: one worked calculation
+
+For one sequence and FP16/BF16 storage:
+
+$$\text{bytes/token} = 2 \times L \times H_{kv} \times D_{head} \times 2$$
+
+- first `2`: one tensor for **K** and one for **V**;
+- `L`: number of layers;
+- `H_kv`: number of key/value heads;
+- `D_head`: dimensions per head;
+- final `2`: bytes per 16-bit value.
+
+For Qwen2.5-0.5B: $2 \times 24 \times 2 \times 64 \times 2 = 12{,}288$ bytes = **12 KiB per token**.
+
+Then:
+
+$$\text{cache bytes} = \text{bytes/token} \times \text{tokens/sequence} \times \text{sequences}$$
+
+Weights, activations, allocator overhead, and serving buffers still need separate memory.
+
+
 ---
 
 ## 💾 The price: cache memory
 
-Bytes per token $= 2 \times \text{layers} \times \text{KV heads} \times \text{head dim} \times 2$ bytes (fp16):
+For one sequence, bytes per token $= 2 \times \text{layers} \times \text{KV heads} \times \text{head dim} \times 2$ bytes (fp16). Multiply by cached tokens and concurrent sequences:
 
 | Model | Layers | KV heads | Head dim | Per token | 2 048 tokens | 32 users |
 |---|---:|---:|---:|---:|---:|---:|
@@ -462,11 +916,13 @@ Bytes per token $= 2 \times \text{layers} \times \text{KV heads} \times \text{he
 
 > Configs from the models' published `config.json` files; sizes computed by `03_kv_cache.py`.
 
+
 ---
 
 ## 🖼️ Static vs continuous batching
 
 ![h:450](img/w13-continuous-batching.svg)
+
 
 ---
 
@@ -483,6 +939,20 @@ Bytes per token $= 2 \times \text{layers} \times \text{KV heads} \times \text{he
 - **Continuous**: after **every step**, finished requests leave and waiting ones join
 - 📐 A simulation with an assumed step-time model, not a measured server
 
+
+---
+## Why continuous batching also needs memory management
+
+Continuous batching lets requests join and leave at every decode iteration. That creates a practical problem: every active sequence has a different, growing KV-cache length.
+
+A simple allocator may reserve space for each sequence's maximum possible length or keep every cache in one contiguous region. This can waste memory through **over-reservation** and **fragmentation**.
+
+- **Over-reservation:** space is allocated for tokens that may never be generated.
+- **Fragmentation:** free memory exists, but not in the right contiguous place or block layout.
+
+vLLM combines continuous batching with **PagedAttention**, which organises KV storage in fixed-size blocks. Better memory utilisation leaves room for more concurrent sequences, which can improve throughput.
+
+
 ---
 
 ## 🧩 vLLM and PagedAttention
@@ -491,9 +961,29 @@ Bytes per token $= 2 \times \text{layers} \times \text{KV heads} \times \text{he
 - **PagedAttention**: "inspired by the classic idea of virtual memory and paging in operating systems"
 - The cache lives in fixed-size **blocks**: "blocks as pages, tokens as bytes, and sequences as processes"
 - Result: "near-optimal memory usage, with a mere waste of under 4%" → more users per GPU; shared prompts share blocks
-- Reported: "up to 24x higher throughput compared to HF and up to 3.5x higher throughput than TGI"
+- Reported in 2023: "up to 24x higher throughput compared to HF and up to 3.5x higher throughput than TGI"
+- Treat these as historical results for particular models and hardware, not a promised speed-up today
 
 > Quotes from the vLLM blog post (June 2023). 🔁 Week 3–4: an OS idea, reused.
+
+
+---
+## PagedAttention: the operating-system analogy
+
+In virtual memory, a program sees pages that need not occupy one uninterrupted physical region. A page table maps logical pages to physical frames.
+
+PagedAttention applies a similar idea to KV cache:
+
+```text
+logical token sequence -> list of KV blocks -> physical KV storage
+```
+
+- A sequence uses fixed-size token blocks rather than one large contiguous reservation.
+- Blocks can be allocated as the sequence grows.
+- Shared prefixes can reference shared blocks with appropriate copy-on-write handling.
+
+The attention kernel reads the necessary blocks. Paging does **not** remove the KV cache or reduce the bytes required per stored token; it reduces allocation waste and enables more flexible sharing.
+
 
 ---
 
@@ -516,11 +1006,13 @@ for output in outputs:
 
 > From the vLLM quickstart and docs front page. Needs an NVIDIA GPU; check T4 support for your version.
 
+
 ---
 
 <!-- _class: lead -->
 
 # 🌍 Not only PyTorch
+
 
 ---
 
@@ -538,6 +1030,29 @@ for output in outputs:
 
 > A map, not a recommendation; check each project's docs before using it.
 
+
+---
+## A final decision map for inference and serving
+
+```text
+Start with a correct eager baseline and representative inputs.
+             |
+             +-- many small ops / launch overhead? -> torch.compile
+             |
+             +-- another language or portable runtime? -> ONNX Runtime
+             |
+             +-- NVIDIA-specific optimisation needed? -> TensorRT experiment
+             |
+             +-- autoregressive generation? -> KV cache
+             |
+             +-- many variable-length requests? -> continuous batching
+             |
+             +-- KV allocation limits concurrency? -> PagedAttention / vLLM
+```
+
+At every step, verify correctness and measure the full request path. The best design can combine several rows because they address different costs.
+
+
 ---
 
 ## 🎓 Project 2, Track B: optimising inference
@@ -553,11 +1068,13 @@ Topics in the brief: weight quantisation · `torch.compile` · KV-cache size · 
 | memory | `torch.cuda.max_memory_allocated()`, weights + KV cache |
 | correctness | same outputs (`assert_close`) or same accuracy |
 
+
 ---
 
 <!-- _class: lead -->
 
 # 🧪 Lab
+
 
 ---
 
@@ -574,6 +1091,7 @@ Topics in the brief: weight quantisation · `torch.compile` · KV-cache size · 
 
 **Predict first:** on a Colab T4, which runtime wins at batch 1? At batch 64?
 
+
 ---
 
 ## 🧾 Answer sheet
@@ -587,17 +1105,19 @@ Topics in the brief: weight quantisation · `torch.compile` · KV-cache size · 
 - From the KV table: how many 2 048-token users fit in the KV cache of Llama-3-8B on a 24 GB GPU after 16 GB of fp16 weights?
 - Report Python, PyTorch, ONNX Runtime versions and GPU / CPU model
 
+
 ---
 
 ## ✅ Takeaways
 
 - 🧠 Inference = forward only; `model.eval()` + `torch.inference_mode()`
 - ⚙️ `torch.compile`: Dynamo captures, Inductor **fuses**; mind **graph breaks** and **recompiles**
-- 📦 ONNX + ONNX Runtime: one file, many runtimes and languages; TensorRT: an engine per GPU
+- 📦 ONNX is a portable model file; ONNX Runtime executes it through providers; TensorRT builds a hardware-specific optimised engine
 - 📏 Gains depend on the model: small ops fuse well, big matmuls are already fast
 - 💬 LLM decode is **memory-bound**: batch users together
 - 💾 **KV cache**: compute keys and values once; it costs memory per token
 - 🚦 **Continuous batching** + **PagedAttention** (vLLM) keep the GPU busy and the memory full
+
 
 ---
 
@@ -613,18 +1133,39 @@ Topics in the brief: weight quantisation · `torch.compile` · KV-cache size · 
 
 **Next weeks:** 🎤 Project presentations (Weeks 14–15): problem, approach, **benchmark**
 
+
+---
+## Compact glossary
+
+| Term | Meaning in this lecture |
+|---|---|
+| Eager execution | Running Python/PyTorch operations as they are encountered |
+| Kernel | Concrete CPU/GPU routine implementing an operation |
+| Fusion | Combining operations to reduce launches and memory traffic |
+| Graph break | Point where Dynamo stops capturing and returns to normal Python |
+| ONNX | Open standard file format for model graphs and weights |
+| ONNX Runtime | Engine that executes ONNX models |
+| Execution provider | Hardware/backend implementation used by ONNX Runtime |
+| Opset | Versioned specification of ONNX operators |
+| TensorRT engine | NVIDIA-targeted optimised executable inference plan |
+| Prefill / decode | Prompt-processing / token-by-token generation phases |
+| KV cache | Stored keys and values reused during generation |
+| Continuous batching | Replacing finished sequences between decode iterations |
+| PagedAttention | Block-based KV-cache memory management |
+
 ---
 
 ## 📚 References
 
 - PyTorch: [Introduction to torch.compile](https://docs.pytorch.org/tutorials/intermediate/torch_compile_tutorial.html) · [`torch.compile` API](https://docs.pytorch.org/docs/stable/generated/torch.compile.html)
-- PyTorch: [Export a PyTorch model to ONNX](https://docs.pytorch.org/tutorials/beginner/onnx/export_simple_model_to_onnx_tutorial.html) · [ONNX Runtime docs](https://onnxruntime.ai/docs/)
+- PyTorch: [Export a PyTorch model to ONNX](https://docs.pytorch.org/tutorials/beginner/onnx/export_simple_model_to_onnx_tutorial.html) · [ONNX introduction](https://onnx.ai/onnx/intro/) · [ONNX Runtime docs](https://onnxruntime.ai/docs/) · [execution providers](https://onnxruntime.ai/docs/execution-providers/)
 - NVIDIA: [TensorRT Quick Start Guide](https://docs.nvidia.com/deeplearning/tensorrt/latest/getting-started/quick-start-guide.html)
 - Kwon et al., [vLLM: Easy, Fast, and Cheap LLM Serving with PagedAttention](https://vllm.ai/blog/2023-06-20-vllm) (blog, 2023) · [vLLM docs](https://docs.vllm.ai/)
 - Kwon et al., [Efficient Memory Management for Large Language Model Serving with PagedAttention](https://arxiv.org/abs/2309.06180) (SOSP 2023)
 - Yu et al., *Orca: A Distributed Serving System for Transformer-Based Generative Models* (OSDI 2022): iteration-level (continuous) batching
 
 Figures `img/w13-*.svg` are drawn by `week13/make_figures.py`; see `img/CREDITS.md`.
+
 
 ---
 
