@@ -8,17 +8,17 @@ Everything runs on a CPU; the distributed scripts start their own processes with
 
 | File | Deck topic | What it shows |
 |---|---|---|
-| `01_pipeline_schedule.py` | pipeline bubble | GPipe timeline as text and the bubble fraction (P-1)/(M+P-1) for several M (arithmetic only) |
+| `01_pipeline_schedule.py` | pipeline bubble | GPipe timeline as text and the bubble fraction (S-1)/(M+S-1) for S stages and several M (arithmetic only) |
 | `02_pipeline_gloo.py` | pipeline parallelism | a real 2-stage `PipelineStage` + `ScheduleGPipe` on 2 CPU processes; gradients equal one-process training |
 | `03_tensor_parallel.py` | tensor parallelism | the Megatron MLP by hand: column-split W1, row-split W2, one all-reduce; equals the full MLP |
 | `04_zero_memory.py` | ZeRO | memory per GPU for DDP and ZeRO-1/2/3; reproduces the paper's 7.5B / 64 GPU example |
 | `05_float_formats.py` | float formats, loss scaling | `torch.finfo` table, overflow / underflow / rounding examples, loss scaling on 100k gradient sizes |
 | `06_amp_train.py` | AMP lab | a small CNN in fp32 vs bf16 / fp16 autocast (+ `GradScaler` for fp16): ms per step, activation memory, accuracy, loss curves (`--plot`) |
-| `07_quantize_int8.py` | INT8 | the quantisation formula by hand, per-tensor vs per-channel scales, then torchao `quantize_` on a trained MLP (size, accuracy, latency; `--compile`) |
+| `07_quantize_int8.py` | INT8 | the quantisation formula by hand (symmetric for weights; asymmetric with a zero point for ReLU and GELU outputs), per-tensor vs per-channel scales, then torchao `quantize_` on a trained MLP (size, accuracy, latency; `--compile`) |
 | `08_read_ds_config.py` + `ds_config.json` | DeepSpeed config | explains each key, checks the batch-size rule, estimates memory per ZeRO stage (DeepSpeed not needed) |
 | `09_zero3_trace.py` | ZeRO-3 trace | `fully_shard` (= ZeRO-3) on 2 processes under `torch.profiler`; writes `trace_rank*.json` for https://ui.perfetto.dev |
 | `dist_utils.py` | all | `launch` and small helpers (copied from Week 11) |
-| `make_figures.py` | all | regenerates the seven `../img/w12-*.svg` figures (`--png DIR` for previews) |
+| `make_figures.py` | all | regenerates the eight `../img/w12-*.svg` figures (`--png DIR` for previews) |
 
 ## Lab
 

@@ -44,7 +44,7 @@ Week 8      writing kernels               indexing, bounds, launches, transfers
 Week 9      making kernels FAST           memory hierarchy, tiling, profiling
 Week 10     feeding the GPU               DataLoader pipelines     ← TODAY
 Week 11–12  many GPUs                     DDP, model parallelism
-Week 13     deployment                    torch.compile
+Week 13     fast inference                torch.compile, KV cache
 ```
 
 > 🚰 A GPU that waits for its input is a GPU you paid for and did not use.

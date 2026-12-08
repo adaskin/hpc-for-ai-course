@@ -36,12 +36,14 @@ def by_hand():
     print(f"   q       = round(x / scale) = {q.int().tolist()}   (stored as int8: 1 byte each)")
     print(f"   x_hat   = q * scale = {[round(v, 4) for v in dequantize(q, scale).tolist()]}")
 
-    print("\n   asymmetric (uint8, with a zero point) for ReLU outputs in [0, 6]:")
-    a = torch.tensor([0.0, 0.7, 3.0, 6.0])
-    s, zp = (a.max() - a.min()) / 255, 0
-    qa = quantize(a, s, zp, 0, 255)
-    print(f"   scale = 6/255 = {s.item():.4f}, zero_point = {zp}, q = {qa.int().tolist()}, "
-          f"x_hat = {[round(v, 3) for v in dequantize(qa, s, zp).tolist()]}")
+    print("\n   asymmetric (uint8 0..255): scale = (max - min) / 255, zero_point = round(-min / scale)")
+    for name, a in [("ReLU outputs in [0, 6]", torch.tensor([0.0, 0.7, 3.0, 6.0])),
+                    ("GELU outputs in [-0.17, 6]", torch.tensor([-0.17, 0.0, 1.0, 6.0]))]:
+        s = (a.max() - a.min()) / 255
+        zp = int(torch.round(-a.min() / s))           # the integer that stands for 0.0
+        qa = quantize(a, s, zp, 0, 255)
+        print(f"   {name}: scale = {s.item():.4f}, zero_point = {zp}, q = {qa.int().tolist()}, "
+              f"x_hat = {[round(v, 3) for v in dequantize(qa, s, zp).tolist()]}")
 
     print("\n2) per-tensor vs per-channel scales, weight matrix 256 x 256 with one outlier row")
     torch.manual_seed(0)
@@ -118,7 +120,7 @@ def with_torchao(compile_too):
         variants[name] = m
     print(f"   layer 0 weight after int8 weight-only: {type(variants['int8 weight-only'][0].weight).__name__}")
 
-    print(f"\n   {'model':20s} {'size MB':>8s} {'accuracy':>9s} {'max |diff|':>11s} "
+    print(f"\n   {'model':20s} {'size MiB':>8s} {'accuracy':>9s} {'max |diff|':>11s} "
           f"{'ms @ batch 1':>13s} {'ms @ batch 256':>15s}")
     for name, m in variants.items():
         with torch.inference_mode():

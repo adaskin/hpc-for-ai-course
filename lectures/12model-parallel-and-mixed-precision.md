@@ -1,4 +1,3 @@
-
 ---
 marp: true
 theme: default
@@ -68,6 +67,56 @@ We will build each idea from the limitation of the previous one. The code is the
 
 ---
 
+<!-- _class: lead -->
+
+# 🔁 Review: three ideas we need today
+
+
+---
+
+## 🧮 Review: compute-bound or memory-bound? (Weeks 6, 9)
+
+![h:360](img/w09-roofline.svg)
+
+- $\text{arithmetic intensity} = \frac{\text{FLOPs}}{\text{bytes moved}}$; T4 ridge ≈ **25 FLOP/byte** (fp32)
+- Left of the ridge the GPU **waits for memory**: fewer bytes per number (fp16, int8) = faster. That is the second half of today
+
+
+---
+
+## 🏋️ Review: one training step, and what it keeps in memory
+
+```python
+model = Net().cuda()                            # parameters:              P numbers
+opt = torch.optim.Adam(model.parameters())      # momentum + variance:    2P numbers
+for x, y in loader:
+    loss = loss_fn(model(x), y)                 # forward: activations saved for backward
+    loss.backward()                             # gradients:               P numbers
+    opt.step()                                  # update: uses all of the above
+    opt.zero_grad()
+```
+
+- In fp32: 4 + 4 + 8 = **16 bytes per parameter**, before activations (Week 11)
+- Parameters, gradients and Adam states are the **model states**: the first half of today shares them between GPUs
+
+
+---
+
+## 📡 Review: the collectives (Week 11)
+
+![h:330](img/w12-collectives.svg)
+
+```python
+dist.all_reduce(t)                           # every rank: the sum
+dist.reduce_scatter_tensor(piece, t)         # rank k: piece k of the sum
+dist.all_gather_into_tensor(full, piece)     # every rank: all the pieces
+```
+
+> Numbers from `week11/01_collectives.py`. ZeRO, FSDP and tensor parallelism use all three.
+
+
+---
+
 ## 🔁 Last week: data parallelism
 
 ```text
@@ -83,29 +132,26 @@ We will build each idea from the limitation of the previous one. The code is the
 ```
 
 - ➗ Mean of the shard gradients = gradient of the whole batch
-- 💍 Ring all-reduce: about $2S$ bytes per GPU, almost independent of N
+- 💍 Ring all-reduce: each GPU sends about **2 × the gradient size**, almost independent of N
 - 🧾 The bill: **16 bytes per parameter**; DDP keeps all of it on every GPU, FSDP keeps 1/N
 
 
 ---
-## A running example
+## 🤔 A running example: will it fit?
 
-Imagine a model with **P = 1 billion parameters** and **N = 4 GPUs**.
-
-Using the mixed-precision ZeRO accounting from this lecture:
+A model with **P = 1 billion parameters**, trained with Adam on **N = 4 GPUs**. Week 11's bill, all in fp32:
 
 ```text
-16-bit parameter copy                 2 bytes per parameter
-16-bit gradient                       2 bytes per parameter
-FP32 master weight + two Adam states 12 bytes per parameter
-                                     
---------------------
-Total persistent model states         16 bytes per parameter
+weights                    4 bytes per parameter
+gradients                  4 bytes per parameter
+Adam momentum + variance   8 bytes per parameter
+------------------------------------------------
+model states              16 bytes per parameter   ->  16 GB for P = 1 B
 ```
 
-A replicated DDP-style copy therefore needs about **16 GB per GPU** for model states alone. ZeRO asks a simple question: **why should every GPU store all 16 GB when they could share the storage?**
+With DDP, **every** GPU stores the same 16 GB. Activations come on top, so fitting 16 GB does not yet mean that training fits.
 
-Activations are extra, so fitting model states does not guarantee that training will fit.
+**Question:** the four GPUs hold four identical copies. Must they? Keep this example in mind: the first part of the lecture answers it.
 
 ---
 ## First: what occupies GPU memory during training?
@@ -115,13 +161,13 @@ For a model with **P parameters**, keep four categories separate:
 | Category | Plain-language meaning | Needed at inference? |
 |---|---|---|
 | **Parameters** | The learned weights and biases | Yes |
-| **Gradients** | The update direction computed by backpropagation | No |
+| **Gradients** | The update direction from backpropagation | No |
 | **Optimiser states** | Adam's momentum and variance values | No |
-| **Activations** | Intermediate layer outputs saved for backward | Only current forward values |
+| **Activations** | Intermediate layer outputs saved for backward | Only the current ones |
 
-Temporary workspace, CUDA context, and communication buffers add more memory.
+Workspace, CUDA context and communication buffers add more.
 
-**Key distinction:** ZeRO mainly shards the first three persistent **model states**. Pipeline and tensor parallelism also divide computation and can reduce activation memory per GPU.
+**Key distinction:** the first three are the persistent **model states**. Today's first technique shares them between GPUs; splitting the computation (later) also divides activations.
 
 ---
 
@@ -177,9 +223,14 @@ Sharding saves memory, but gathering and reducing require communication. This me
 
 | Split | Each GPU holds | Sends | How often |
 |---|---|---|---|
-| **Data** (DDP, ZeRO, FSDP) | all layers (or 1/N shards) | gradients (+ params for ZeRO-3) | during backward / layer computation |
+| **Data** (DDP, FSDP; ZeRO next) | all layers (or 1/N shards) | gradients (+ params if sharded) | during backward / layer computation |
 | **Pipeline** | a few whole layers | activations to the **next** GPU | per micro-batch |
 | **Tensor** | a slice of **every** layer | activations, **all-reduce** | **every layer**, forward and backward |
+
+
+---
+
+## 📡 Reading the table
 
 - 🐢 Tensor parallelism talks the most: it usually needs a fast GPU-to-GPU link such as **NVLink** inside one machine
 - **NVLink** connects GPUs directly; **PCIe** usually connects a GPU to the CPU and is slower
@@ -196,9 +247,27 @@ Sharding saves memory, but gathering and reducing require communication. This me
 
 
 ---
+
+## 🤔 Question: four GPUs, four identical copies
+
+Back to the running example: 1 B parameters, 4 GPUs, plain data parallel (DDP).
+
+```text
+GPU 0   [ weights | gradients | Adam states ]   16 GB
+GPU 1   [ weights | gradients | Adam states ]   16 GB    the SAME values
+GPU 2   [ weights | gradients | Adam states ]   16 GB    on every GPU
+GPU 3   [ weights | gradients | Adam states ]   16 GB
+```
+
+After the all-reduce, every GPU applies the **same** averaged gradient to the **same** weights with the **same** Adam states.
+
+**Question:** what if each GPU kept only **one quarter** of the Adam states and updated only its quarter of the weights? What would that save, and what would the GPUs then need to send each other?
+
+
+---
 ## ZeRO: the name and the purpose
 
-**ZeRO** means **Zero Redundancy Optimizer**. DeepSpeed is the library that implements it in this lecture.
+**Answer:** that is **ZeRO**, the **Zero Redundancy Optimizer** (in DeepSpeed).
 
 Ordinary data parallelism gives every GPU a complete copy of the parameters, gradients, and optimiser states. ZeRO removes that redundancy in three steps:
 
@@ -214,9 +283,20 @@ When computation needs a complete parameter tensor, ZeRO-3 temporarily gathers i
 
 ---
 
+## 🤔 Question: 4 + 4 + 8, or 2 + 2 + 12?
+
+Week 11 counted **16 bytes per parameter**: fp32 weights (4) + fp32 gradients (4) + Adam momentum and variance (8).
+
+The ZeRO paper and DeepSpeed's examples also count **16 bytes per parameter**, but as **2 + 2 + 12**.
+
+**Question:** which bytes moved, and why would anyone keep **two** copies of every weight?
+
+
+---
+
 ## 🧾 The bill, in mixed precision
 
-Let **P** be the number of parameters and **N** the number of GPUs. In the standard mixed-precision ZeRO example, the model states take **16 bytes per parameter**, split as follows:
+**Answer:** same total, different split. **Mixed precision** (after the break) computes with a **16-bit copy** of each weight and updates an fp32 **master copy**.
 
 | Part | Bytes per parameter |
 |---|---:|
@@ -226,8 +306,8 @@ Let **P** be the number of parameters and **N** the number of GPUs. In the stand
 | **total** | **16** |
 
 - 🤯 The **optimizer states are 3/4 of the bill**: shard them first
-- The paper writes the fp32 portion as $K$; its value depends on the optimizer
-- This table counts **persistent model states**, not temporary activations, communication buffers, or memory fragmentation
+
+> Model states only, no activations. The paper calls the 12 fp32 bytes $K$.
 
 
 ---
@@ -240,18 +320,18 @@ Let **P** be the number of parameters and **N** the number of GPUs. In the stand
 ---
 ## Read the ZeRO stages with N = 4
 
-Suppose one parameter contributes 16 bytes of model state in total. Per GPU, before temporary gathers:
+The running example (P = 1 B, N = 4), per GPU, before temporary gathers:
 
-| Stage | Optimiser states | Gradients | Parameters | Approximate total |
-|---|---|---|---|---:|
-| 0 / DDP | full | full | full | 16 bytes |
-| 1 | 1/4 | full | full | 7 bytes |
-| 2 | 1/4 | 1/4 | full | 4 bytes |
-| 3 | 1/4 | 1/4 | 1/4 | 4 bytes |
+| Stage | Each GPU keeps 1/4 of | Bytes per parameter | GB for P = 1 B |
+|---|---|---:|---:|
+| DDP | nothing | 16 | 16 |
+| 1 | Adam states | 4 + 12/4 = 7 | 7 |
+| 2 | + gradients | 2 + 14/4 = 5.5 | 5.5 |
+| 3 | + parameters | 16/4 = 4 | 4 |
 
-For the mixed-precision breakdown used here, Stage 1 is `4P + 12P/N`, Stage 2 is `2P + 14P/N`, and Stage 3 is `16P/N`.
+In general (bytes): Stage 1 = `4P + 12P/N`, Stage 2 = `2P + 14P/N`, Stage 3 = `16P/N`.
 
-**Check:** Stage 2 and Stage 3 can have similar *persistent* memory when N is small. Their difference becomes important as N grows, and Stage 3 also changes when parameters are gathered.
+**Answer to the running example:** ZeRO-3 needs 4 GB per GPU instead of 16. The gap between Stages 2 and 3 grows with N.
 
 ---
 
@@ -308,12 +388,19 @@ Example: **P = 7.5 billion** parameters on **N = 64** GPUs (the ZeRO paper's Fig
 - **CPU RAM** is larger but slower than GPU memory; **NVMe** is disk-based and slower still
 - 🐢 The price: data crosses PCIe (Week 10 example: about 12 GB/s), so transfer time can dominate a step
 
+> The ZeRO-Offload quote describes the original system. Our `ds_config.json` offloads with **stage 3**, which the config reference allows: "Valid for ZeRO stage 1, 2, 3".
+
+
+---
+
+## 🧊 What sharding and offload made possible
+
 | Without ZeRO | With ZeRO (DeepSpeed tutorial) |
 |---|---|
 | 1.5 B GPT-2 on eight V100s runs out of memory | stage 1 trains it |
 | | stage 2: 10 B parameters on 32 V100s |
 
-> Quotes from the official DeepSpeed ZeRO tutorial.
+> Quotes from the official DeepSpeed ZeRO tutorial and the DeepSpeed config reference.
 
 
 ---
@@ -358,6 +445,22 @@ for step, batch in enumerate(data_loader):
 ```
 
 > "DeepSpeed will automatically initialize the distributed environment during its `initialize`."
+
+
+---
+
+## Batch vocabulary before the config
+
+- A **micro-batch** is what one GPU processes in one forward and backward pass
+- **Gradient accumulation** adds the gradients of several micro-batches before **one** optimizer step, so a GPU can train with a larger batch than fits in its memory at once
+- The **global batch** is what one optimizer step sees, over all GPUs:
+
+```text
+global batch = micro-batch per GPU × accumulation steps × number of GPUs
+          64 =                   8 ×                  2 × 4
+```
+
+The config on the next slide sets all three numbers.
 
 
 ---
@@ -418,16 +521,25 @@ Batch rule: micro-batch × accumulation × data-parallel replicas = 8 × 2 × 4 
 
 `localhost:0,1,2,3` selects local GPU IDs. A hostfile lists machines for a multi-node run. If the batch rule disagrees, DeepSpeed stops with an error.
 
-`08_read_ds_config.py` (no DeepSpeed needed) explains each key, checks the rule, and estimates memory for 1.3 B parameters on 4 GPUs:
+> Launcher lines from the official Getting Started page.
+
+
+---
+
+## 📏 What does this config need per GPU?
+
+`08_read_ds_config.py` (no DeepSpeed needed) explains each key, checks the batch rule, and estimates model-state memory for 1.3 B parameters on 4 GPUs:
 
 ```text
   ZeRO stage 0:   20.8 GB
   ZeRO stage 1:    9.1 GB
   ZeRO stage 2:    7.2 GB
   ZeRO stage 3:    5.2 GB  <- this config
+  with offload_optimizer the 15.6 GB of fp32 optimizer states (all ranks together) move to CPU RAM
 ```
 
-> Launcher lines from the official Getting Started page. Activations are not counted.
+- Activations are not counted
+- With the offload, 3.9 GB of each GPU's 5.2 GB (its Adam share) sits in CPU RAM, leaving about 1.3 GB per GPU
 
 
 ---
@@ -449,6 +561,30 @@ rank 0, 3 steps, width 512: selected events (CPU time, ms)
 - 5 blocks × 3 steps × **2 all-gathers** (forward and backward) = 30; × **1 reduce-scatter** = 15
 - 🐢 Here communication costs far more than the matmuls: the model is tiny and the CPU link slow
 - 🔎 Open `trace_rank0.json` at **ui.perfetto.dev**: all-gathers **before** each layer, reduce-scatters **after** its backward
+
+
+---
+
+## 📌 Summary: ZeRO and DeepSpeed
+
+Running example: P = 1 B, Adam, mixed precision, N = 4 GPUs. **GB per GPU:**
+
+```text
+             16-bit weights   16-bit grads   fp32 master + Adam    total
+DDP                2               2               12               16
+ZeRO-1             2               2                3                7
+ZeRO-2             2               0.5              3                5.5
+ZeRO-3 (=FSDP)     0.5             0.5              3                4
+ZeRO-3 + offload   0.5             0.5              0 (in CPU RAM)   1
+```
+
+```python
+engine, _, _, _ = deepspeed.initialize(model=model, model_parameters=model.parameters(),
+                                       config="ds_config.json")    # the stage is in the config
+loss = engine(batch); engine.backward(loss); engine.step()
+```
+
+- 📡 ZeRO-1/2 send about what DDP sends, ZeRO-3 about 1.5×; offload pays in PCIe time
 
 
 ---
@@ -483,37 +619,46 @@ A **micro-batch** is a smaller piece of the original mini-batch. Instead of send
 ```text
 mini-batch = micro-batch 0 + micro-batch 1 + ... + micro-batch M-1
 
-stage 0 -> activations -> stage 1 -> activations -> ... -> stage P-1
+stage 0 -> activations -> stage 1 -> activations -> ... -> stage S-1
 ```
 
 The receiving GPU does **not** need the original input; it needs the previous stage's activations. During backward, gradients travel in the opposite direction.
 
-A **pipeline bubble** is idle time while a stage waits for earlier or later stages to finish work.
+We write **S** for the number of stages and **M** for the number of micro-batches.
+
+---
+
+## 🤔 Question: four GPUs, one after another
+
+Give each of **S = 4** GPUs a quarter of the layers. Send **one** batch through: forward from GPU 0 to GPU 3, then backward from GPU 3 to GPU 0.
+
+**Question:** what is each GPU doing most of the time? Sketch a timeline with one row per GPU before you look at the next slide.
 
 ---
 
 ## 🖼️ Split by layers, then fill the pipe
 
-![h:500](img/w12-pipeline.svg)
+![h:430](img/w12-pipeline.svg)
+
+> **Answer:** waiting. With one batch each GPU is idle 3/4 of the time. Cutting the batch into micro-batches fills the pipe; the idle time is the **pipeline bubble**.
 
 
 ---
 
 ## 🫧 The bubble
 
-Assume **P equally fast stages**, **M equally sized micro-batches**, and ignore communication for this idealised estimate. Each GPU is then idle for a fraction
+Assume **S equally fast stages** and **M equal micro-batches**, and ignore communication. Each GPU is idle for a fraction
 
-$$\text{bubble} = \frac{P-1}{M+P-1}$$
+$$\text{bubble} = \frac{S-1}{M+S-1}$$
 
-For $P = 4$ (from `01_pipeline_schedule.py`):
+For $S = 4$ (from `01_pipeline_schedule.py`):
 
 | M (micro-batches) | 1 | 4 | 8 | 16 | 32 |
 |---|---:|---:|---:|---:|---:|
 | idle fraction | 75% | 43% | 27% | 16% | 9% |
 
-- ➕ More micro-batches = smaller bubble
-- ➖ But each micro-batch is smaller (less efficient matmuls), and GPipe keeps **all M** micro-batches' activations until their backward
-- GPipe paper: the bubble becomes small when $M \ge 4P$; it does not disappear completely
+- ➕ More micro-batches, smaller bubble (GPipe paper: small when $M \ge 4S$)
+- ➖ But each micro-batch is smaller (less efficient matmuls), and GPipe (next slide) keeps **all M** micro-batches' activations until their backward
 
 
 ---
@@ -521,7 +666,7 @@ For $P = 4$ (from `01_pipeline_schedule.py`):
 ## 🔀 Schedules: GPipe and 1F1B
 
 ```text
-GPipe (P = 4, M = 4): all forwards, then all backwards
+GPipe (S = 4, M = 4): all forwards, then all backwards
 GPU 0:  F0 F1 F2 F3 .  .  .  .  .  .  B3 B2 B1 B0
 GPU 3:  .  .  .  F0 F1 F2 F3 B3 B2 B1 B0 .  .  .
 
@@ -529,7 +674,7 @@ GPU 3:  .  .  .  F0 F1 F2 F3 B3 B2 B1 B0 .  .  .
 GPU 3:  .  .  .  F0 B0 F1 B1 F2 B2 F3 B3 .  .  .
 ```
 
-- **1F1B** means *one forward, one backward*. It has the same ideal bubble, but the standard schedule stores activations for about **P** micro-batches per GPU rather than all **M**
+- **1F1B** means *one forward, one backward*. Same ideal bubble, but each GPU keeps activations for at most **S** micro-batches (stage 0 keeps S, the last stage keeps 1) rather than all **M**
 - PyTorch ships `ScheduleGPipe`, `Schedule1F1B`, `ScheduleInterleaved1F1B`, zero-bubble schedules and more in `torch.distributed.pipelining`
 
 > Schedule names from `torch.distributed.pipelining` in PyTorch 2.15.
@@ -566,6 +711,28 @@ rank 0: holds 1088 parameters; max |grad_pipeline - grad_single| = 3.7e-09
 
 ---
 
+## 📌 Summary: pipeline parallelism
+
+```text
+S = 4 stages (GPUs), M = 4 micro-batches, forward pass only
+GPU 0   F0 F1 F2 F3 .  .  .
+GPU 1   .  F0 F1 F2 F3 .  .
+GPU 2   .  .  F0 F1 F2 F3 .
+GPU 3   .  .  .  F0 F1 F2 F3          "." = idle = the bubble
+```
+
+- Each GPU stores **only its layers** and sends **activations** to the next GPU: works across machines
+- Bubble $\frac{S-1}{M+S-1}$: S = 4, M = 4 → **43%**; M = 32 → **8.6%**
+- 1F1B: same bubble, but at most **S** micro-batches of activations in memory
+
+```python
+schedule = ScheduleGPipe(stage, n_microbatches=4, loss_fn=loss_fn)   # or Schedule1F1B
+schedule.step(x)          # first stage feeds the input; the last one passes target=y
+```
+
+
+---
+
 <!-- _class: lead -->
 
 # ✂️ Tensor parallelism (Megatron-style)
@@ -578,17 +745,22 @@ A neural-network layer often contains a matrix multiplication:
 
 $$Y = XW$$
 
-Instead of giving the whole matrix `W` to every GPU, tensor parallelism gives each GPU a slice.
+Instead of giving the whole matrix `W` to every GPU, tensor parallelism gives each GPU a slice. The scheme below comes from **Megatron-LM**, NVIDIA's library for training large transformers.
 
 - A **column-parallel** layer splits the output features: each GPU computes some columns of `Y`.
 - A **row-parallel** layer splits the input features: each GPU computes a partial contribution, then the contributions are added.
+
+
+---
+
+## 🤔 Question: where to cut the MLP?
 
 The important constraint is the operation between two layers:
 
 - An element-wise operation such as ReLU or GeLU can run independently on each column shard.
 - A nonlinearity cannot be distributed across partial sums that have not yet been added.
 
-That is why the next MLP uses a column split, then a row split, and only one all-reduce.
+**Question for the next slides:** an MLP has two matrices, $W_1$ then $W_2$, with GeLU between them. Which one should we cut by columns and which by rows, so that the GPUs talk **only once**?
 
 ---
 
@@ -619,7 +791,7 @@ Each GPU stores half of `W1` and half of `W2`. Both GPUs return the full output 
 
 ## 🧮 Why columns first, then rows
 
-MLP: $Y = \text{GeLU}(XW_1)\,W_2$. Split $W_1 = [A_1 \; A_2]$ by **columns** and $W_2$ by **rows** into $B_1$ (top half) and $B_2$ (bottom half):
+MLP: $Y = \text{GeLU}(XW_1)\,W_2$. Split $W_1 = [\,A_1 \mid A_2\,]$ by **columns** and $W_2$ by **rows** into $B_1$ (top half) and $B_2$ (bottom half):
 
 $$Y = \text{GeLU}(XA_1)\,B_1 \;+\; \text{GeLU}(XA_2)\,B_2$$
 
@@ -627,7 +799,7 @@ $$Y = \text{GeLU}(XA_1)\,B_1 \;+\; \text{GeLU}(XA_2)\,B_2$$
 - GeLU works element by element, so each GPU applies it to **its own** columns
 - One **all-reduce** adds the two terms
 - ❌ Split $W_1$ by rows instead: you need the **sum before** the GeLU, because GeLU(a + b) is **not** GeLU(a) + GeLU(b): an extra all-reduce
-- The code on the next slide uses ReLU to make the same point; the column-then-row reasoning is identical
+- The code on the next slide uses ReLU instead: same reasoning
 
 > PyTorch TP tutorial: shard w1 "in the colwise fashion" and w2 "in the rowwise fashion" "so that there is only one `allreduce` communication".
 
@@ -677,6 +849,27 @@ parallelize_module(
 - It should run "within a fast communication channel, such as NVLink"
 
 > Abridged from the official PyTorch *Tensor Parallel* tutorial.
+
+
+---
+
+## 📌 Summary: tensor parallelism
+
+```text
+         W1 split by COLUMNS          W2 split by ROWS
+GPU 0    x ─► x·A1 ─► GELU ─────────► ·B1 ─┐
+                                           ├─► all-reduce (sum) ─► y on both GPUs
+GPU 1    x ─► x·A2 ─► GELU ─────────► ·B2 ─┘
+         no communication until here       ONE all-reduce per MLP in the forward pass
+```
+
+- Each GPU stores **half of every weight matrix** and does half of its FLOPs
+- One all-reduce per MLP in the forward pass, one more in the backward pass: needs **NVLink**, so keep it inside one machine
+
+```python
+parallelize_module(block, tp_mesh, {"feed_forward.w1": ColwiseParallel(),
+                                    "feed_forward.w2": RowwiseParallel()})
+```
 
 
 ---
@@ -783,26 +976,34 @@ From `torch.finfo` (`05_float_formats.py`):
 
 ---
 
-## 💥 Three ways to go wrong
+## 💥 Three ways to go wrong (`05_float_formats.py`)
 
-| Problem | Example (`05_float_formats.py`) | fp16 | bf16 |
+| Problem | Example | fp16 | bf16 |
 |---|---|---|---|
 | **overflow** (too big) | 70 000 | `inf` ❌ | 70 144 ✅ |
 | **underflow** (too small) | 1e-8, a small gradient | `0` ❌ | 1.0e-8 ✅ |
 | **rounding** (too few digits) | 1 + 0.0004 | 1 ❌ | 1 ❌ |
 | | 257 | 257 ✅ | 256 ❌ |
 
-- 🧊 Rounding is why AMP keeps **fp32 master weights**: `w + lr * g` with a tiny update would round back to `w` in 16 bits
-- 🧯 Underflow is why fp16 needs **loss scaling**
+- 🧊 Rounding is why **AMP** (PyTorch's Automatic Mixed Precision) keeps **fp32 master weights**: a tiny update `w + lr * g` rounds back to `w` in 16 bits. Underflow needs its own fix: next slide
+
+
+---
+
+## 🤔 Question: a gradient too small for fp16
+
+A gradient is **1e-8**. The smallest positive fp16 number is about **6e-8**, so the cast gives **0**, and that weight stops learning.
+
+**Question:** we want to stay in fp16 for speed. How can we keep this gradient without changing the format? Hint: every gradient is computed from the loss.
 
 
 ---
 
 ## 🖼️ Loss scaling: shift the gradients into range
 
-![h:400](img/w12-loss-scaling.svg)
+![h:380](img/w12-loss-scaling.svg)
 
-> Illustrative gradient sizes; orange = fp16 subnormals (few bits left). Multiply the loss by $S$, so every gradient is $S$ times bigger; divide by $S$ before the update.
+> **Answer:** multiply the loss by a **scale factor** (`scale`), so every gradient is `scale` times bigger; divide by `scale` before the update. Illustrative gradient sizes; orange = fp16 subnormals (few bits left).
 
 
 ---
@@ -810,11 +1011,11 @@ From `torch.finfo` (`05_float_formats.py`):
 
 Suppose a tiny gradient is `g = 1e-8`, and our FP16 representation would round it to zero.
 
-1. Choose a scale, for example `S = 1024`.
-2. Compute the scaled loss: `S × loss`.
-3. Backpropagation produces `S × g = 1.024e-5`, which is easier to represent.
-4. Before the optimiser update, divide the gradient by `S` to recover the correct scale.
-5. If gradients contain `inf` or `NaN`, skip the update and reduce `S`.
+1. Choose a scale, for example `scale = 1024`.
+2. Compute the scaled loss: `scale × loss`.
+3. Backpropagation produces `scale × g = 1.024e-5`, which is easier to represent.
+4. Before the optimiser update, divide the gradient by `scale` to recover the correct size.
+5. If gradients contain `inf` or `NaN`, skip the update and reduce `scale`.
 
 The scale does **not** make the true gradient larger; it temporarily moves computation into a representable range.
 
@@ -831,11 +1032,11 @@ The scale does **not** make the true gradient larger; it temporarily moves compu
 | cast directly | **27.4%** | 0% |
 | scaled by $2^{16}$ = 65 536, then cast | **0.0%** | 0.0% |
 
-`GradScaler` picks $S$ for you, **dynamically** (defaults in PyTorch 2.15):
+`GradScaler` picks `scale` for you, **dynamically** (defaults in PyTorch 2.15):
 
-- starts at $S = 65\,536$
-- `inf`/`NaN` in the gradients: **skip** the step, halve $S$
-- 2000 good steps in a row: double $S$
+- starts at `scale` = 65 536
+- `inf`/`NaN` in the gradients: **skip** the step, halve `scale`
+- 2000 good steps in a row: double `scale`
 
 > AMP recipe: "Gradient scaling helps prevent gradients with small magnitudes from flushing to zero ("underflowing")".
 
@@ -893,9 +1094,9 @@ for epoch in range(epochs):
         with torch.autocast(device_type=device, dtype=torch.float16, enabled=use_amp):
             output = net(input)
             loss = loss_fn(output, target)
-        scaler.scale(loss).backward()     # backward on loss × S
+        scaler.scale(loss).backward()     # backward on loss × scale
         scaler.step(opt)                  # unscale; skip if inf/NaN
-        scaler.update()                   # adjust S
+        scaler.update()                   # adjust scale
         opt.zero_grad()
 ```
 
@@ -915,15 +1116,22 @@ loss.backward()                           # no GradScaler: bf16 has fp32's range
 optimizer.step()
 ```
 
-| GPU | fp16 Tensor Cores | bf16 | Use |
+- Check with `torch.cuda.is_bf16_supported()`
+- Recipe tip: matrix dimensions that are multiples of 8 often map better to Tensor Core kernels
+- The recipe reports significant speed-ups on Tensor Core GPUs, but the result is workload- and hardware-dependent
+
+
+---
+
+## 🖥️ Which 16-bit format on which hardware?
+
+| Hardware | fp16 Tensor Cores | bf16 | Use |
 |---|---|---|---|
 | T4 (Colab) | ✅ | no native BF16 Tensor Cores | **fp16 + GradScaler** |
 | A100, H100 | ✅ | ✅ | **bf16** |
 | Intel Xeon with AMX (our CPU) | – | ✅ | bf16 |
 
-- Check with `torch.cuda.is_bf16_supported()`
-- Recipe tip: matrix dimensions that are multiples of 8 often map better to Tensor Core kernels
-- The recipe reports significant speed-ups on Tensor Core GPUs, but the result is workload- and hardware-dependent
+**AMX** (Advanced Matrix Extensions) is Intel's on-chip matrix unit in recent Xeon CPUs; it computes in bf16 and int8, which is why our CPU shows speed-ups in the lab.
 
 
 ---
@@ -947,9 +1155,9 @@ Small CNN, batch 64, 200 steps, 4 CPU threads with AMX (`06_amp_train.py`):
 
 ## 📉 The loss curves overlap
 
-![h:430](img/w12-amp-loss.svg)
+![h:380](img/w12-amp-loss.svg)
 
-> ✅ The check that matters: same curve, same accuracy, less time. Run it with your own seed.
+> ✅ Same curve, same accuracy, less time. 100.0% vs 99.8% is run-to-run noise, not a gain: try your own seed. Data: synthetic 3×32×32 images, 10 classes.
 
 
 ---
@@ -968,6 +1176,33 @@ Small CNN, batch 64, 200 steps, 4 CPU threads with AMX (`06_amp_train.py`):
 
 ---
 
+## 📌 Summary: mixed precision
+
+```text
+fp32 master weights
+  │  copy to 16 bits
+  ▼
+forward + backward in fp16 / bf16 (Tensor Cores); fp16 uses loss × scale
+  │
+  ▼
+16-bit gradients ─► unscale (÷ scale) ─► fp32 optimizer step ─► new fp32 master weights
+```
+
+| | fp16 | bf16 |
+|---|---|---|
+| range | small: tiny gradients become 0 | same as fp32 |
+| `GradScaler` | **needed** | not needed |
+| on a T4 (Colab) | ✅ Tensor Cores | ❌ (A100, H100, ...) |
+
+```python
+with torch.autocast("cuda", dtype=torch.float16):      # a dtype per operation
+    loss = loss_fn(model(x), y)
+scaler.scale(loss).backward(); scaler.step(opt); scaler.update()
+```
+
+
+---
+
 <!-- _class: lead -->
 
 # ⚡ FP8: 8-bit training
@@ -975,7 +1210,7 @@ Small CNN, batch 64, 200 steps, 4 CPU threads with AMX (`06_amp_train.py`):
 
 ---
 
-## ⚡ FP8 on Hopper and Blackwell
+## ⚡ FP8 on Hopper (H100) and Blackwell (B200) GPUs
 
 - "H100 GPU introduced support for a new datatype, FP8"
 - **E4M3**: "values up to +/-448" · **E5M2**: "values up to +/-57344"
@@ -989,7 +1224,7 @@ Small CNN, batch 64, 200 steps, 4 CPU threads with AMX (`06_amp_train.py`):
 
 ---
 
-## 🛠️ Transformer Engine in code
+## 🛠️ Transformer Engine (NVIDIA's FP8 layers) in code
 
 ```python
 import transformer_engine.pytorch as te
@@ -1005,7 +1240,7 @@ with te.autocast(enabled=True, recipe=fp8_recipe):     # like torch.autocast
 ```
 
 - 🔁 Same pattern as AMP: swap the layer, wrap the forward in an autocast
-- ⚠️ FP8 acceleration requires supported hardware and software (for example, Hopper-class GPUs); a T4 will not provide it. We read this example rather than run it
+- ⚠️ Needs FP8 hardware (Hopper or newer); a T4 cannot run it, so we only read this example
 
 > From the official Transformer Engine FP8 primer (older releases call it `te.fp8_autocast`).
 
@@ -1018,9 +1253,28 @@ with te.autocast(enabled=True, recipe=fp8_recipe):     # like torch.autocast
 
 
 ---
+## 💾 Why: bytes per parameter at inference
+
+At inference the bill is just the **weights** (plus the KV cache, next week):
+
+| Format | Bytes per parameter | 7 B model | Fits a 15 GB T4? |
+|---|---:|---:|---|
+| fp32 | 4 | 28 GB | ❌ |
+| fp16 / bf16 | 2 | 14 GB | ⚠️ barely, no room left |
+| **int8** | 1 | 7 GB | ✅ |
+| int4 | 0.5 | 3.5 GB | ✅ |
+
+- 🚚 Text generation is **memory-bound** (Week 9): fewer bytes = faster tokens
+- 🎓 Project 2, Track B (inference): measure exactly this
+
+**Question:** how can a weight take **1 byte**, and what do we lose?
+
+
+---
+
 ## Quantisation: approximate a float with an integer
 
-**Quantisation** maps a continuous-looking range of floating-point values to a finite set of integer levels.
+**Answer:** **quantisation** maps a continuous-looking range of floating-point values to a finite set of integer levels.
 
 Two pieces of metadata make the mapping useful:
 
@@ -1033,24 +1287,7 @@ float x  -- quantise --> integer q  -- dequantise --> approximate float x_hat
 
 We store or compute with `q`, but `x_hat` is generally not exactly `x`. The central question is therefore not only “How much memory did we save?” but also “How much accuracy did we lose?”
 
-In the next example, weights use a symmetric signed mapping and ReLU activations use an asymmetric unsigned mapping.
-
----
-
-## 💾 Why: bytes per parameter at inference
-
-No gradients or Adam at inference: the bill is just the **weights** (plus the KV cache, next week).
-
-| Format | Bytes per parameter | 7 B model | Fits a 15 GB T4? |
-|---|---:|---:|---|
-| fp32 | 4 | 28 GB | ❌ |
-| fp16 / bf16 | 2 | 14 GB | ⚠️ barely, no room left |
-| **int8** | 1 | 7 GB | ✅ |
-| int4 | 0.5 | 3.5 GB | ✅ |
-
-- 🚚 Generating text is **memory-bound** (Week 9): fewer bytes read = faster tokens
-- 🎓 Project 2, Track B (inference): measure exactly this
-
+Next: a symmetric mapping for weights, an asymmetric one for activations.
 
 ---
 
@@ -1063,7 +1300,7 @@ $$q = \text{round}(x / \text{scale}) + \text{zero\_point} \qquad \hat x = (q - \
 
 ---
 
-## 🧮 Worked example (`07_quantize_int8.py`)
+## 🧮 Worked example: symmetric (weights), `07_quantize_int8.py`
 
 **Symmetric** (weights, centred on 0): zero point 0, $\text{scale} = \max|x| / 127$
 
@@ -1074,14 +1311,27 @@ q       = round(x / scale) = [-50, 0, 25, 127]     (1 byte each)
 x_hat   = q * scale        = [-1.0, 0.0, 0.5, 2.54]
 ```
 
-**Asymmetric** (ReLU outputs $x=[0,0.7,3,6]$ in [0, 6]): uint8 has **256 values**, 0..255; here zero point 0 and $\text{scale} = 6/255$
-
-```text
-scale = 0.0235, zero_point = 0, q = [0, 30, 128, 255], x_hat = [0.0, 0.706, 3.012, 6.0]
-```
-
 - ✅ Rounding error is at most scale / 2 **when the value is inside the represented range**; values outside it are clipped
 - ⚠️ One huge value makes the scale big for **everyone** when all values share one scale
+
+
+---
+
+## 🧮 Worked example: asymmetric (activations)
+
+Activations are often one-sided (ReLU ≥ 0) or skewed (GELU ≥ −0.17). Map $[x_{min}, x_{max}]$ onto **uint8**, the 256 values 0..255:
+
+$$\text{scale} = \frac{x_{max} - x_{min}}{255} \qquad \text{zero\_point} = \text{round}\left(\frac{-x_{min}}{\text{scale}}\right)$$
+
+```text
+ReLU outputs [0, 0.7, 3, 6]      scale = 6/255    = 0.0235   zero_point = 0   q = [0, 30, 128, 255]
+GELU outputs [-0.17, 0, 1, 6]    scale = 6.17/255 = 0.0242   zero_point = 7   q = [0, 7, 48, 255]
+```
+
+- ReLU: the minimum is 0, so the zero point happens to be 0; the gain is using **all 256 levels** for non-negative values
+- GELU: the integer **7** stands for the float 0.0, exactly
+
+> From `07_quantize_int8.py`.
 
 
 ---
@@ -1140,18 +1390,38 @@ model = torch.compile(model)                                # fuse the int8 kern
 
 ## 📊 Demo: a trained MLP on CPU
 
-MLP 256 → 1024 → 1024 → 1024 → 10 (`07_quantize_int8.py --compile`):
+MLP 256 → 1024 → 1024 → 1024 → 10 on a synthetic 10-class task (noisy clusters), `07_quantize_int8.py --compile`:
 
-| Model | Size | Accuracy | ms @ batch 1 | ms @ batch 256 |
+| Model | Size (MiB) | Accuracy | ms @ batch 1 | ms @ batch 256 |
 |---|---:|---:|---:|---:|
-| fp32 | 9.05 MB | 78.90% | 0.21 | 3.5 |
-| int8 weight-only (eager) | **2.29 MB** | 78.90% | 0.46 | 4.4 |
-| W8A8 + `torch.compile` | **2.29 MB** | 78.82% | 0.18 | **0.75** |
+| fp32 | 9.05 | 78.90% | 0.21 | 3.5 |
+| int8 weight-only (eager) | **2.29** | 78.90% | 0.46 | 4.4 |
+| W8A8 + `torch.compile` | **2.29** | 78.82% | 0.18 | **0.75** |
 
 - 🗜️ **Always 4× smaller**, accuracy almost unchanged
 - ⚡ **Faster only with the right kernel**: W8A8 + compile 4.7× faster at batch 256
 
 > 📏 One run, 4 CPU threads with AMX int8: re-run and use your own numbers.
+
+
+---
+
+## 📌 Summary: 8-bit numbers
+
+```text
+weights            [-1.0,  0.0,  0.5,  2.54]       scale = max|w| / 127 = 0.02
+q = round(w/scale) [ -50,    0,   25,   127]       1 byte each instead of 4
+w ≈ q × scale      [-1.0,  0.0,  0.5,  2.54]       error at most scale / 2
+```
+
+| | FP8 | INT8 |
+|---|---|---|
+| mainly for | **training** | **inference** |
+| hardware | H100, B200 (not the T4) | most GPUs and CPUs |
+| in PyTorch | Transformer Engine | torchao `quantize_` |
+
+- 🎯 One **scale per channel** keeps an outlier row from ruining the rest
+- ⚡ 4× smaller always; **faster** only with a fused int8 kernel (`torch.compile`)
 
 
 ---
@@ -1206,6 +1476,19 @@ outputs = layers.Activation("softmax", dtype="float32")(x)   # keep the output f
 
 
 ---
+## Quick check before the lab
+
+Answer without looking at the formulas:
+
+1. Why does ZeRO-3 still need an all-gather?
+2. Why does a pipeline need more than one micro-batch?
+3. Why can GeLU run separately after a column split but not before partial row sums are combined?
+4. Why can BF16 often train without loss scaling even though it has fewer mantissa bits than FP16?
+5. Why can an INT8 model be four times smaller but not four times faster?
+
+If any answer is unclear, revisit the corresponding diagram before running the scripts. The lab is intended to test these ideas, not only to produce numbers.
+
+---
 
 > "Scripts in `week12/`: all run on CPU; `06` also runs on a GPU."
 
@@ -1233,23 +1516,31 @@ outputs = layers.Activation("softmax", dtype="float32")(x)   # keep the output f
 
 > *"On ______, fp16/bf16 was ______× faster and used ______× less memory; the loss curves ______."*
 
-- `01_pipeline_schedule.py`: the smallest M with a bubble under 10% for P = 8
-- `08_read_ds_config.py --params 7e9 --gpus 8`: which ZeRO stage fits a 40 GB GPU?
+- `01_pipeline_schedule.py --stages 8`: the smallest M with a bubble under 10% for S = 8
+- `08_read_ds_config.py --params 7e9 --gpus 8`: which ZeRO stage fits a 40 GB GPU **and leaves at least 8 GB for activations**?
 - Report Python, PyTorch and GPU / CPU model
 
 
 ---
-## Quick check before the lab
 
-Answer without looking at the formulas:
+## 🧭 The whole lecture on one slide
 
-1. Why does ZeRO-3 still need an all-gather?
-2. Why does a pipeline need more than one micro-batch?
-3. Why can GeLU run separately after a column split but not before partial row sums are combined?
-4. Why can BF16 often train without loss scaling even though it has fewer mantissa bits than FP16?
-5. Why can an INT8 model be four times smaller but not four times faster?
+```text
+Training does not fit, or is too slow. What is too big?
 
-If any answer is unclear, revisit the corresponding diagram before running the scripts. The lab is intended to test these ideas, not only to produce numbers.
+  the model states (16 B/param) ──► ZeRO-1/2/3, FSDP, offload        (DeepSpeed)
+  the stack of layers            ──► pipeline: S stages, M micro-batches
+  one layer                      ──► tensor parallel, inside one machine
+  the bytes per number           ──► bf16 / fp16 (AMP) ─► FP8 ─► INT8
+
+Combine the splits: tensor × pipeline × data = 3D parallelism
+```
+
+**The running example (P = 1 B, N = 4 GPUs):**
+
+- Training: DDP **16 GB** per GPU → ZeRO-3 **4 GB** → ZeRO-3 + offload **1 GB**
+- Inference weights: fp32 4 GB → fp16 **2 GB** → INT8 **1 GB**
+
 
 ---
 
@@ -1258,7 +1549,7 @@ If any answer is unclear, revisit the corresponding diagram before running the s
 - 🧩 **Three splits:** data (batch), pipeline (layers), tensor (inside each layer)
 - 💾 **ZeRO** shards optimizer states → gradients → parameters; ZeRO-3 = FSDP
 - 🛠️ **DeepSpeed**: one config file; `initialize`, `backward`, `step`
-- 🚰 Pipeline bubble $\frac{P-1}{M+P-1}$; tensor parallel needs **NVLink**
+- 🚰 Pipeline bubble $\frac{S-1}{M+S-1}$ (S stages, M micro-batches); tensor parallel needs **NVLink**
 - 🔢 **AMP**: fp16/bf16 compute, fp32 master weights; fp16 needs a **GradScaler**, bf16 does not
 - 🗜️ **INT8**: 4× smaller; per-channel scales beat outliers; speed needs fused kernels
 
@@ -1291,6 +1582,12 @@ If any answer is unclear, revisit the corresponding diagram before running the s
 | Model states | Parameters, gradients, and optimiser states |
 | Stage | Layers assigned to one pipeline participant |
 | Micro-batch | One small piece of a mini-batch |
+
+---
+## Compact glossary (continued)
+
+| Term | Meaning in this lecture |
+|---|---|
 | Tensor parallelism | Splitting operations inside a layer |
 | Master weights | Higher-precision weights used for stable updates |
 | Calibration | Representative inference runs used to choose quantisation ranges |

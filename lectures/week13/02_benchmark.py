@@ -101,7 +101,7 @@ def main():
     print(f"torch {torch.__version__}, onnxruntime {ort.__version__}, device {device}, "
           f"{torch.get_num_threads()} threads; model {a.model}, "
           f"{sum(p.numel() for p in model.parameters()):,} parameters")
-    print(f"ONNX export: {export_s:.1f} s, file {os.path.getsize(path) / 2**20:.2f} MB, "
+    print(f"ONNX export: {export_s:.1f} s, file {os.path.getsize(path) / 2**20:.2f} MiB, "
           f"providers {session.get_providers()}\n")
 
     print(f"{'batch':>5s} {'runtime':>14s} {'first call':>11s} {'median ms':>10s} "

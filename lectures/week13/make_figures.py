@@ -230,14 +230,50 @@ def fig_cuda_vs_triton():
     return fig
 
 
+def fig_kernel_routes():
+    """Three ways to get a GPU kernel: Numba CUDA (per thread), Triton (per block) and
+    torch.compile (Inductor writes the Triton kernel for you)."""
+    fig, ax = blank((10.5, 4.7), (0, 32), (0.6, 14.6))
+    mono = "DejaVu Sans Mono"
+    ax.text(11.2, 13.8, "what YOU write", ha="center", fontsize=12, weight="bold", color=INK)
+    ax.text(21.3, 13.8, "compiler", ha="center", fontsize=12, weight="bold", color=INK)
+    ax.text(28.9, 13.8, "runs on", ha="center", fontsize=12, weight="bold", color=INK)
+    rows = [(10.0, "Numba CUDA\n(Week 8)", BLUE, BLUE_L,
+             "the work of ONE THREAD", "i = cuda.grid(1)\nif i < n: y[i] = 2*x[i] + 1",
+             "Numba\nshared memory, coalescing:\nyou arrange them"),
+            (5.6, "Triton\n(today)", GREEN, GREEN_L,
+             "the work of ONE BLOCK", "offs = pid*B + tl.arange(0, B)\ntl.store(y+offs, 2*x+1, mask)",
+             "Triton\nthreads, coalescing,\nshared memory: automatic"),
+            (1.2, "torch.compile\n(today)", ORANGE, ORANGE_L,
+             "nothing GPU-specific", "y = 2 * x + 1\n(plain PyTorch)",
+             "Dynamo + Inductor\nfuse the ops, then\nwrite a Triton kernel")]
+    for y, name, ec, fc, what, code, comp in rows:
+        box(ax, 0.2, y, 4.8, 3.0, name, fc=fc, ec=ec, fs=11.5, weight="bold")
+        box(ax, 5.6, y, 11.2, 3.0, "", fc="white", ec=ec, lw=1.6)
+        ax.text(11.2, y + 2.35, what, ha="center", va="center", fontsize=11, weight="bold", color=ec)
+        ax.text(11.2, y + 1.05, code, ha="center", va="center", fontsize=9.6, family=mono, color=INK)
+        arrow(ax, 16.8, y + 1.5, 17.6, y + 1.5)
+        box(ax, 17.6, y, 7.4, 3.0, comp, fc=fc, ec=ec, fs=9.6)
+    for y in (10.0, 5.6):
+        arrow(ax, 25.0, y + 1.5, 25.8, y + 1.5)
+        box(ax, 25.8, y + 0.4, 6.0, 2.2, "GPU code (PTX)\nNVIDIA GPU", fc=GRAY_L, ec=GRAY, fs=10)
+    arrow(ax, 21.3, 4.2, 21.3, 5.6, color=ORANGE, lw=2.2)
+    ax.text(21.7, 4.9, "a Triton kernel", ha="left", va="center", fontsize=9.6, color=ORANGE,
+            weight="bold")
+    box(ax, 25.8, 1.6, 6.0, 2.2, "on a CPU: C++ /\nOpenMP loop instead", fc=GRAY_L, ec=GRAY, fs=10)
+    arrow(ax, 25.0, 2.7, 25.8, 2.7)
+    return fig
+
+
 TEXT_SCALE = {"w13-fusion": 1.15, "w13-compile-stack": 1.1, "w13-export-paths": 1.1,
               "w13-prefill-decode": 1.3, "w13-continuous-batching": 1.2, "w13-kv-cache": 1.15,
-              "w13-cuda-vs-triton": 1.1}
+              "w13-cuda-vs-triton": 1.1, "w13-kernel-routes": 1.15}
 
 FIGS = {"w13-fusion": fig_fusion, "w13-compile-stack": fig_compile_stack,
         "w13-export-paths": fig_export_paths, "w13-prefill-decode": fig_prefill_decode,
         "w13-kv-cache": fig_kv_cache, "w13-continuous-batching": fig_continuous_batching,
-        "w13-cuda-vs-triton": fig_cuda_vs_triton}
+        "w13-cuda-vs-triton": fig_cuda_vs_triton,
+        "w13-kernel-routes": fig_kernel_routes}
 
 if __name__ == "__main__":
     png = Path(sys.argv[sys.argv.index("--png") + 1]) if "--png" in sys.argv else None

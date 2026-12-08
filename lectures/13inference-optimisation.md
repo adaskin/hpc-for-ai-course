@@ -67,6 +67,64 @@ These are not five interchangeable buttons. Each solves a different bottleneck, 
 
 ---
 
+<!-- _class: lead -->
+
+# 🔁 Review: what we need today
+
+
+---
+
+## 🧮 Review: the roofline (Weeks 6, 9)
+
+![h:330](img/w09-roofline.svg)
+
+- Left of the ridge (T4: **25** FLOP/byte in fp32, about **200** with fp16 Tensor Cores) the GPU **waits for memory**
+- Element-wise ops (add, GELU) and LLM decoding sit far to the left: to go faster, **move fewer bytes**
+
+
+---
+
+## 🗄️ Review: where the bytes live (Week 9)
+
+![h:360](img/w09-memory-hierarchy.svg)
+
+- Each **separate** PyTorch op reads its input from VRAM and writes its result back to VRAM
+- A **fused** kernel keeps the in-between values in **registers**: that is what `torch.compile` and Triton do today
+
+
+---
+
+## 🧵 Review: a kernel from Week 8 (Numba CUDA)
+
+```python
+from numba import cuda
+
+@cuda.jit
+def axpb(x, y):                    # runs once for EVERY thread
+    i = cuda.grid(1)               # my element: blockIdx.x * blockDim.x + threadIdx.x
+    if i < x.size:                 # the last block may stick out past the end
+        y[i] = 2.0 * x[i] + 1.0
+
+threads = 256                                  # threads per block
+blocks = (x.size + threads - 1) // threads     # ceil(n / 256) blocks
+axpb[blocks, threads](x, y)                    # launch the grid
+```
+
+- You write the work of **one thread**; the GPU runs one copy per element
+- Keep this kernel in mind: today we write it again in **Triton**
+
+
+---
+
+## 🖼️ Review: grid → blocks → threads
+
+![h:430](img/w06-simt-hierarchy.svg)
+
+> With 8 threads per block, thread 0 of block 1 computes element 1 × 8 + 0 = 8 (Week 6).
+
+
+---
+
 ## 🔁 Last week: big models, small numbers
 
 ```text
@@ -78,7 +136,7 @@ These are not five interchangeable buttons. Each solves a different bottleneck, 
  ZeRO 1 → 2 → 3: shard optimizer states → + gradients → + parameters (= FSDP)
 ```
 
-- 🫧 Pipeline bubble $\frac{P-1}{M+P-1}$ · ✂️ tensor parallel needs NVLink
+- 🫧 Pipeline bubble $\frac{S-1}{M+S-1}$ (S stages, M micro-batches) · ✂️ tensor parallel needs NVLink
 - 🗜️ INT8 was **4× smaller** always, but **faster only with `torch.compile`**: today we see why
 
 
@@ -111,7 +169,9 @@ One user, a 0.5 B-parameter model in fp16 on a T4, generating one token:
  batch 32:  read 1 GB of weights  ->  32 tokens      up to about 32x, ideally
 ```
 
-> 🔗 This is why serving systems batch, and why INT8 (fewer bytes) can speed up generation. The batch-32 figure is an idealised memory-bound estimate; compute, attention, scheduling, and communication reduce the real gain.
+- Batch 32 ≈ 32 FLOP/byte, still below the fp16 ridge (65 TFLOP/s ÷ 320 GB/s ≈ 200). Only **weight** reads are shared: each user's **KV cache** (later today) is read separately
+
+> 🔗 Why serving systems batch, and why INT8 speeds up generation.
 
 
 ---
@@ -392,15 +452,53 @@ Before moving on, check three measurements separately: **first-call time, warmed
 
 ---
 
+## 📌 Summary: torch.compile
+
+```text
+eager      t1 = 2x   t2 = t1 + 1   t3 = GELU(t2)   t4 = sigmoid(x)   y = t3 · t4
+           5 kernels: every t is written to VRAM and read back
+
+compiled   x ─► [ 2x, +1, GELU, sigmoid, · in ONE kernel ] ─► y
+           1 kernel: read x once, write y once
+```
+
+```python
+model = torch.compile(model)     # same model, same outputs
+y = model(x)                     # 1st call: capture + compile (slow); later calls: fast
+```
+
+| Watch out for | Why | What to do |
+|---|---|---|
+| the first call | it compiles (880 ms in our run) | warm up before timing |
+| graph breaks | Python the compiler cannot follow | `TORCH_LOGS=graph_breaks` |
+| recompiles | a new shape or dtype | pad to a few sizes, warm them up |
+
+
+---
+
 <!-- _class: lead -->
 
 # 🔱 Triton: writing the GPU kernel yourself
 
 
 ---
-## What is Triton, and why look at it now?
 
-**Triton** is a language and compiler for writing GPU kernels in Python. You mark a Python function with `@triton.jit`; Triton compiles it for your GPU at the first launch.
+## 🤔 Question: we already have two ways to get a GPU kernel
+
+```text
+Week 8   Numba CUDA      you write everything, one THREAD at a time:
+                         index, bounds check, shared memory, coalescing
+Today    torch.compile   you write nothing: the compiler fuses and writes the kernel
+```
+
+**Question:** your model has a new operation that `torch.compile` does not fuse well, and a hand-tuned CUDA kernel would take days. Is there something **in between**?
+
+
+---
+
+## What is Triton?
+
+**Answer:** **Triton**, a language and compiler for GPU kernels, written in Python. Like Numba CUDA, **you** write the kernel; unlike Numba CUDA, you write it for a whole **block** of elements, and the compiler handles the threads inside the block.
 
 You have already used it: on a GPU, Inductor (inside `torch.compile`) writes its fused kernels in Triton.
 
@@ -415,18 +513,27 @@ Why write a kernel yourself?
 
 ---
 
-## 🧠 CUDA thinks in threads, Triton thinks in blocks
+## 🖼️ Three routes to a GPU kernel
 
-| | CUDA (Week 8) | Triton |
-|---|---|---|
-| Official name of the model | "Scalar Program, Blocked Threads" | "Blocked Program, Scalar Threads" |
-| You write the work of | one **thread**: one element | one **program**: a block of elements |
-| "Who am I?" | `blockIdx.x * blockDim.x + threadIdx.x` | `tl.program_id(0)` |
-| Coalescing, shared memory (Week 9) | you arrange them | the compiler does |
+![h:450](img/w13-kernel-routes.svg)
 
-The Triton compiler applies, among others, "automatic coalescing, thread swizzling, pre-fetching, automatic vectorization, ... shared memory allocation/synchronization".
+> Numba CUDA and Triton: **you** write the kernel. `torch.compile`: Inductor writes a **Triton** kernel for you (on a CPU, a C++ loop).
 
-> Quotes from the *Introduction* of Triton's programming guide.
+
+---
+
+## 🆚 Numba CUDA vs Triton vs torch.compile
+
+| | Numba CUDA | Triton | `torch.compile` |
+|---|---|---|---|
+| who writes the kernel | you | you | Inductor |
+| you write the work of | one **thread** | one **block** | nothing: plain PyTorch |
+| my element(s) | `cuda.grid(1)` | `pid*B + tl.arange(0,B)` | – |
+| bounds check | `if i < n:` | `mask = offs < n` | – |
+| shared memory | you (Week 9) | the compiler | the compiler |
+| runs on | NVIDIA | NVIDIA, AMD | CPUs, GPUs |
+
+> Triton's guide: CUDA is "Scalar Program, Blocked Threads"; Triton is "Blocked Program, Scalar Threads".
 
 
 ---
@@ -440,7 +547,52 @@ The Triton compiler applies, among others, "automatic coalescing, thread swizzli
 
 ---
 
-## 🛠️ Vector add: the official first tutorial
+## 🧩 The review kernel `y = 2x + 1`, now in Triton
+
+```python
+import triton
+import triton.language as tl
+
+@triton.jit                                    # compiled for the GPU at the first launch
+def axpb_kernel(x_ptr, y_ptr, n, BLOCK: tl.constexpr):   # runs once per PROGRAM
+    pid = tl.program_id(0)                     # which program am I?  (Numba: block index)
+    offs = pid * BLOCK + tl.arange(0, BLOCK)   # ALL my indices at once: a vector
+    mask = offs < n                            # True where the index is real (Numba: if i < n)
+    x = tl.load(x_ptr + offs, mask=mask)       # read BLOCK numbers in one statement
+    tl.store(y_ptr + offs, 2.0 * x + 1.0, mask=mask)   # (Numba: y[i] = 2.0 * x[i] + 1.0)
+
+axpb_kernel[(triton.cdiv(n, 256),)](x, y, n, BLOCK=256)  # grid = how many programs
+```
+
+- Same maths as Numba's `axpb`; the difference is **one index vs a vector of indices**
+- `BLOCK: tl.constexpr` is fixed when the kernel compiles, so it can be a vector length
+
+
+---
+
+## 🔍 Line by line, with n = 10 and BLOCK = 4
+
+`triton.cdiv(10, 4)` = **3 programs**. Program 2 runs:
+
+```text
+pid  = 2
+offs = 2*4 + [0, 1, 2, 3]   = [8, 9, 10, 11]
+mask = offs < 10            = [T, T, F, F]
+x    = load(x_ptr + offs)   = [x8, x9, -, -]       masked lanes are not loaded
+store(y_ptr + offs, 2x+1)  -> y8 and y9 written; 10 and 11 untouched
+```
+
+| Numba CUDA | Triton |
+|---|---|
+| 3 blocks × 4 threads; each thread computes **one** `i` | 3 programs; each computes **4** offsets |
+| `if i < n:` idles 2 threads | `mask` switches off 2 lanes |
+
+> Part 1 of `05_triton_kernels.py` prints who owns each element: `[0, 0, 0, 0, 1, 1, 1, 1, 2, 2]`.
+
+
+---
+
+## 🛠️ Vector add: the official first tutorial, same pattern
 
 ```python
 @triton.jit
@@ -485,48 +637,37 @@ Check it as the tutorial does: `(add(x, y) - (x + y)).abs().max()` prints `0.0`
 
 ---
 
-## 🔍 Who wrote each element?
+## 🔗 Our running example as one Triton kernel
 
-**Problem:** 10 elements, `BLOCK_SIZE = 4`. Which program handles which element?
+`y = gelu(2x + 1) * sigmoid(x)`: the same skeleton as `axpb_kernel`; only the maths in the middle changes.
 
 ```python
 @triton.jit
-def who_kernel(out_ptr, n_elements, BLOCK_SIZE: tl.constexpr):
-    pid = tl.program_id(axis=0)
-    offsets = pid * BLOCK_SIZE + tl.arange(0, BLOCK_SIZE)
+def fused_kernel(x_ptr, out_ptr, n_elements, BLOCK_SIZE: tl.constexpr):
+    pid = tl.program_id(axis=0)                               # the same first four
+    offsets = pid * BLOCK_SIZE + tl.arange(0, BLOCK_SIZE)     # lines as axpb_kernel
     mask = offsets < n_elements
-    tl.store(out_ptr + offsets, pid + tl.zeros([BLOCK_SIZE], dtype=tl.int32), mask=mask)
-
-who_kernel[(triton.cdiv(10, 4),)](out, 10, BLOCK_SIZE=4)      # cdiv(10, 4) = 3 programs
-```
-
-Program 0 owns offsets 0–3, program 1 owns 4–7, program 2 owns 8–11 with mask `[T, T, F, F]`:
-
-```text
-[0, 0, 0, 0, 1, 1, 1, 1, 2, 2]
+    x = tl.load(x_ptr + offsets, mask=mask)                   # read x ONCE
+    z = x * 2.0 + 1.0                                         # eager ops 1-2: 2x + 1
+    gelu = 0.5 * z * (1.0 + tl.erf(z * 0.7071067811865476))   # op 3: GELU (0.707 = 1/√2)
+    sig = 1.0 / (1.0 + tl.exp(-x))                            # op 4: sigmoid(x)
+    tl.store(out_ptr + offsets, gelu * sig, mask=mask)        # op 5: multiply; write y ONCE
 ```
 
 
 ---
 
-## 🔗 Our running example as one Triton kernel
+## 🔗 What the fused kernel saves
 
-```python
-@triton.jit
-def fused_kernel(x_ptr, out_ptr, n_elements, BLOCK_SIZE: tl.constexpr):
-    pid = tl.program_id(axis=0)
-    offsets = pid * BLOCK_SIZE + tl.arange(0, BLOCK_SIZE)
-    mask = offsets < n_elements
-    x = tl.load(x_ptr + offsets, mask=mask)                   # read x once
-    z = x * 2.0 + 1.0
-    gelu = 0.5 * z * (1.0 + tl.erf(z * 0.7071067811865476))   # exact GELU, like PyTorch
-    sig = 1.0 / (1.0 + tl.exp(-x))
-    tl.store(out_ptr + offsets, gelu * sig, mask=mask)        # write y once
+```text
+eager PyTorch    5 kernels    x -> t1 -> t2 -> t3 --+
+                              x -> t4 --------------+--> y     every t: to VRAM and back
+fused (Triton)   1 kernel     x -> registers -> y              read x once, write y once
 ```
 
-- Same fusion as `torch.compile`: **one load, one store**, the rest in registers
-- Max |error| against PyTorch: 1.2e-06, which is fp32 rounding
-- Inductor's own Triton code, on a GPU: `TORCH_LOGS=output_code python 01_compile_basics.py`
+- Bytes per element (fp32): eager **44**, fused **8** (counted at the end of the lecture)
+- GELU here is PyTorch's exact default, $\tfrac{1}{2}z\,(1 + \text{erf}(z/\sqrt{2}))$; max \|error\| against PyTorch is 1.2e-06 (fp32 rounding)
+- `torch.compile` writes a kernel like this for you. See it on a GPU: `TORCH_LOGS=output_code python 01_compile_basics.py`
 
 
 ---
@@ -547,15 +688,38 @@ import triton
 
 
 ---
+
 ## Where Triton fits
 
 | You want | Reach for |
 |---|---|
 | a faster PyTorch model, no new code | `torch.compile` (it writes Triton for you) |
-| one custom operation, still in Python | Triton |
+| one custom operation, still in Python, block by block | Triton |
+| per-thread control in Python, a CPU simulator for learning | Numba CUDA (Week 8) |
 | full control of threads, shared memory and warps | CUDA C++ (Weeks 8–9) |
 
-All three still run **inside PyTorch**, on PyTorch tensors. At the end of the lecture we put every GPU tool of the course side by side on one kernel.
+All of them can run **inside PyTorch**, on PyTorch tensors. At the end of the lecture we put every GPU tool of the course side by side on one kernel.
+
+
+---
+
+## 📌 Summary: Triton
+
+```text
+Numba CUDA     you write one THREAD    i = cuda.grid(1)                   if i < n: ...
+Triton         you write one BLOCK     offs = pid*B + tl.arange(0, B)     mask = offs < n
+torch.compile  you write nothing       Inductor writes the Triton kernel for you
+```
+
+Every Triton kernel today had the same six steps:
+
+```text
+who am I (pid) ─► my offsets ─► mask ─► load ─► compute ─► store
+```
+
+- Launch: `kernel[(triton.cdiv(n, B),)](...)`: the grid is the **number of programs**
+- No GPU: `TRITON_INTERPRET=1` runs it on the CPU, for learning and checking
+- Write one when a custom op dominates and `torch.compile` does not fuse it well
 
 The next section addresses a different requirement: using the model in another language, runtime, or deployment environment.
 
@@ -611,7 +775,7 @@ This distinction prevents three common misunderstandings:
 | “ONNX runs my model.” | An engine such as **ONNX Runtime** executes the graph. |
 | “ONNX is always faster than PyTorch.” | The same model may be faster, slower, or unchanged; benchmark it. |
 | “Exporting changes the learning algorithm.” | Export captures the trained inference computation; it does not retrain the model. |
-| “An ONNX file works everywhere without checks.” | The runtime must support the model's operators, opset, shapes, and data types. |
+| “An ONNX file works everywhere without checks.” | The runtime must support the model's operators, opset (operator-set version), shapes, and data types. |
 | “I no longer need to validate outputs.” | Always compare exported outputs with the original model on representative inputs. |
 
 The original model remains useful as the correctness reference. Keep the export script and dependency versions with the generated file.
@@ -893,7 +1057,7 @@ onnxrt = lambda x: session.run(None, {in_name: x.numpy()})[0]
 
 - All three outputs agree within `rtol = atol = 1e-4`; this is a numerical tolerance, not bit-for-bit equality
 - These are CPU results on one shared container. Do not assume the same ranking on a GPU
-- ONNX export took 1.5 s; the file is 2.1 MB
+- ONNX export took 1.5 s; the file is 2.1 MiB
 
 
 ---
@@ -910,6 +1074,26 @@ onnxrt = lambda x: session.run(None, {in_name: x.numpy()})[0]
 - 📏 Lesson: **measure your own model**. Compilers remove overhead and memory trips, not FLOPs
 
 > One run each on a shared container (`--model mlp` for this table): numbers move by 10–30% between runs.
+
+
+---
+
+## 📌 Summary: ONNX, runtimes and the benchmark
+
+```text
+export   torch.onnx.export(model, (example,), dynamo=True)  ─►  model.onnx (graph + weights)
+run      ort.InferenceSession("model.onnx", providers=[...])
+where    CPUExecutionProvider · CUDAExecutionProvider · TensorrtExecutionProvider
+```
+
+| | What it is | Use it when |
+|---|---|---|
+| `torch.compile` | a compiler inside PyTorch | you stay in Python and PyTorch |
+| ONNX | a **file format** | the model must leave PyTorch |
+| ONNX Runtime | an **engine** that runs ONNX files | C++, C#, Java, JS, CPU servers |
+| TensorRT | NVIDIA's **engine builder** | an NVIDIA GPU, maximum speed |
+
+- 📏 Our CPU benchmark: the CNN gained (fusion), the big-matmul MLP almost nothing: **measure your own model**
 
 
 ---
@@ -1005,7 +1189,7 @@ Caching exchanges memory for less repeated computation. It does not make attenti
 
 ---
 
-## 🛠️ A KV cache in four lines
+## 🛠️ The KV cache in code: the core lines
 
 ```python
 def forward(self, x, cache=None):
@@ -1044,6 +1228,35 @@ Tiny decoder (3.9 M parameters, 4 layers), prompt 32, 480 new tokens, CPU:
 
 
 ---
+## 🤔 Question: same size, four times less cache?
+
+| Model | Layers | Attention heads | Head width | KV cache per token (fp16) |
+|---|---:|---:|---:|---:|
+| Llama-2-7B | 32 | 32 | 128 | **512 KiB** |
+| Llama-3-8B | 32 | 32 | 128 | **128 KiB** |
+
+Same number of layers, same number of attention heads, similar size.
+
+**Question:** why does Llama-3-8B store **4× less** cache per token? To answer it we need one more word of attention vocabulary: **heads**.
+
+
+---
+
+## Attention heads, and sharing them (GQA)
+
+- **Heads:** attention runs as **H** small attentions in parallel. Each head has its own Q, K and V vectors of width $D_{head} = D / H$ (Llama: 4096 / 32 = 128), so each head can look for a different pattern
+- **Multi-head attention (MHA):** every query head has its own key/value head: $H_{kv} = H$ (Llama-2-7B: 32)
+- **Grouped-query attention (GQA):** a group of query heads **shares** one key/value head: $H_{kv} < H$ (Llama-3-8B: 32 query heads, **8** key/value heads)
+
+```text
+MHA:   q1 q2 q3 q4              GQA:   q1 q2 q3 q4
+       k1 k2 k3 k4                     k1    k2       one K/V head per 2 query heads
+```
+
+**Answer:** the cache stores K and V for each **key/value** head: 32 → 8 heads is **4× less** cache.
+
+
+---
 ## KV-cache memory: one worked calculation
 
 For one sequence and FP16/BF16 storage:
@@ -1052,7 +1265,7 @@ $$\text{bytes/token} = 2 \times L \times H_{kv} \times D_{head} \times 2$$
 
 - first `2`: one tensor for **K** and one for **V**;
 - `L`: number of layers;
-- `H_kv`: number of key/value heads;
+- `H_kv`: number of key/value heads (previous slide);
 - `D_head`: dimensions per head;
 - final `2`: bytes per 16-bit value.
 
@@ -1086,9 +1299,20 @@ For one sequence, bytes per token $= 2 \times \text{layers} \times \text{KV head
 
 ---
 
+## 🤔 Question: the request that finished early
+
+A server decodes **8 requests** together (8 "slots"). One request needs **9** output tokens, another needs **473**. The batch keeps running until its **longest** request is done.
+
+**Question:** what does the slot of the 9-token request do for the other 464 steps? What would you change?
+
+
+---
+
 ## 🖼️ Static vs continuous batching
 
-![h:450](img/w13-continuous-batching.svg)
+![h:400](img/w13-continuous-batching.svg)
+
+> **Answer:** with static batching the slot sits empty. **Continuous batching** gives it to a waiting request after every decode step.
 
 
 ---
@@ -1176,6 +1400,26 @@ for output in outputs:
 
 ---
 
+## 📌 Summary: serving LLMs
+
+```text
+prompt ─► PREFILL: all prompt tokens at once (compute-bound) ─► fills the KV cache
+          DECODE:  one token per step (memory-bound): read weights + cache, append 1 K,V
+```
+
+- 💾 **KV cache**: keep K and V of past tokens; bytes/token = 2 × L × H_kv × D_head × 2 (fp16)
+  - Llama-3-8B: **128 KiB** per token; 2 048 tokens × 32 users = **8 GiB**
+- 🚦 **Continuous batching**: refill a slot as soon as its request ends (simulation: 294 → 608 tokens/s)
+- 📄 **PagedAttention** (vLLM): the cache in fixed-size pages, like virtual memory, so little is wasted
+
+```python
+llm = LLM(model="facebook/opt-125m")                    # all of the above, inside vLLM
+outputs = llm.generate(prompts, SamplingParams(temperature=0.8))
+```
+
+
+---
+
 <!-- _class: lead -->
 
 # 🌍 Not only PyTorch
@@ -1224,7 +1468,7 @@ At every step, verify correctness and measure the full request path. The best de
 
 ## 🎓 Project 2, Track B: optimising inference
 
-Topics in the brief: weight quantisation · `torch.compile` · KV-cache size · static vs dynamic batching · continuous batching (check T4 support) · speculative decoding · prompt and generation length
+Topics in the brief: weight quantisation · `torch.compile` · KV-cache size · static vs dynamic batching · continuous batching (check T4 support) · speculative decoding (a small draft model proposes tokens; the big model checks them in one pass) · prompt and generation length
 
 **Measure like today:**
 
@@ -1283,7 +1527,7 @@ cp.ElementwiseKernel("float32 x", "float32 y", "float z = 2.0f * x + 1.0f; y = .
 
 The maths is the same in all of them. What changes is **who computes the index**: you, or the tool.
 
-> All seven read the **same** GPU tensor without copying (DLPack). Full code: `week13/06_compare_backends.py`.
+> All seven share the **same** GPU tensor, no copies (**DLPack**: a standard for sharing GPU arrays). Code: `week13/06_compare_backends.py`.
 
 
 ---
@@ -1357,7 +1601,7 @@ Our arithmetic, not a measurement: 16 M floats (≈ 16.8 million) at the T4's 32
 | CuPy elementwise | NVRTC for `compute_75` | builds |
 | CuPy arrays | not run (needs a GPU) | |
 
-- Errors against eager PyTorch on 4 096 floats; about 1e-6 is fp32 rounding
+- **NVRTC** is CUDA's runtime compiler, the one CuPy uses; errors are against eager PyTorch on 4 096 floats (about 1e-6 is fp32 rounding)
 - **Lab:** run `06_compare_backends.py` on a Colab T4 and fill in the ms column
 
 
@@ -1424,8 +1668,26 @@ On Colab (Runtime → T4 GPU): `pip install cupy-cuda12x numba-cuda`, then run b
 
 - `06_compare_backends.py` on the T4: fill in the ms column of the bytes-to-milliseconds slide. What fraction of 320 GB/s does your fastest kernel reach?
 - `03_kv_cache.py --new 960`: how does ms per token grow without the cache?
-- From the KV table: how many 2 048-token users fit in the KV cache of Llama-3-8B on a 24 GB GPU after 16 GB of fp16 weights?
+- From the KV table: how many 2 048-token users fit in the KV cache of Llama-3-8B on a 24 GiB GPU after 16 GiB of fp16 weights?
 - Report Python, PyTorch, ONNX Runtime versions and GPU / CPU model
+
+
+---
+
+## 🧭 The whole lecture on one slide
+
+```text
+a trained model
+  ├─ stay in PyTorch   eval() + inference_mode() ─► torch.compile (Triton on a GPU)
+  ├─ one custom op     write the kernel yourself in Triton
+  ├─ leave PyTorch     torch.onnx.export ─► model.onnx ─► ONNX Runtime (CPU, CUDA, TensorRT)
+  └─ generate text     prefill + decode ─► KV cache ─► continuous batching ─► vLLM
+```
+
+Inference is mostly **memory-bound**, so every tool today does one of four things:
+
+- **fuse** ops (fewer trips to VRAM) · **batch** users (share each weight read)
+- **cache** what does not change (K, V) · **measure** before and after, with the same inputs
 
 
 ---
