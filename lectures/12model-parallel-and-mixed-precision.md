@@ -314,6 +314,17 @@ The ZeRO paper and DeepSpeed's examples also count **16 bytes per parameter**, b
 
 ## 🖼️ ZeRO stages: what each GPU keeps (N = 4)
 
+Let N = number of GPUs. Let P = number of parameters.
+
+| Stage | What each GPU keeps **full** | What each GPU keeps **1/N of** | Memory per GPU |
+|:---|---|---|---|
+| **DDP** | weights, grads, Adam | — | 16P |
+| **ZeRO-1** | weights, grads | Adam (m, v) | 4P + 12P/N |
+| **ZeRO-2** | weights | grads, Adam | 2P + 14P/N |
+| **ZeRO-3** | — | weights, grads, Adam | 16P/N |
+
+---
+
 ![h:480](img/w12-zero-stages.svg)
 
 
@@ -462,7 +473,6 @@ global batch = micro-batch per GPU × accumulation steps × number of GPUs
 
 The config on the next slide sets all three numbers.
 
-
 ---
 
 ## 📄 A DeepSpeed config: `week12/ds_config.json`
@@ -470,7 +480,7 @@ The config on the next slide sets all three numbers.
 The JSON config is a contract: it tells DeepSpeed the batch geometry, numeric format, ZeRO stage, and optional CPU offload.
 
 
-```text
+```json
 {
   "train_batch_size": 64,
   "train_micro_batch_size_per_gpu": 8,
@@ -1602,7 +1612,7 @@ Combine the splits: tensor × pipeline × data = 3D parallelism
 - DeepSpeed: [Getting Started](https://www.deepspeed.ai/getting-started/) · [ZeRO tutorial](https://www.deepspeed.ai/tutorials/zero/) · [config reference](https://www.deepspeed.ai/docs/config-json/)
 - GPipe: Huang et al., [arXiv 1811.06965](https://arxiv.org/abs/1811.06965) · Megatron-LM: Shoeybi et al., [arXiv 1909.08053](https://arxiv.org/abs/1909.08053)
 - PyTorch: [Tensor Parallel tutorial](https://docs.pytorch.org/tutorials/intermediate/TP_tutorial.html) · [pipelining](https://docs.pytorch.org/docs/stable/distributed.pipelining.html) · [AMP recipe](https://docs.pytorch.org/tutorials/recipes/recipes/amp_recipe.html) · [AMP docs](https://docs.pytorch.org/docs/stable/amp.html)
-- NVIDIA [Transformer Engine FP8 primer](https://docs.nvidia.com/deeplearning/transformer-engine/user-guide/examples/fp8_primer.html) · TensorFlow [mixed precision guide](https://www.tensorflow.org/guide/mixed_precision)
+- NVIDIA [Transformer Engine FP8 primer](https://docs.nvidia.com/deeplearning/transformer-engine/examples/fp8_primer.html) · TensorFlow [mixed precision guide](https://www.tensorflow.org/guide/mixed_precision)
 - Gholami et al., [A Survey of Quantization Methods for Efficient Neural Network Inference](https://arxiv.org/abs/2103.13630) (2021) · [torchao](https://github.com/pytorch/ao)
 
 Figures `img/w12-*.svg` are drawn by `week12/make_figures.py` and `06_amp_train.py`; see `img/CREDITS.md`.
