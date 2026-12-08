@@ -233,16 +233,36 @@ Lower latency and higher throughput are related but not identical. A server can 
 ## 🧠 Primer: inference mode in PyTorch
 
 ```python
+# 1. Nothing special — full autograd graph built
+y = model(x)
+
+# 2. no_grad — skips graph construction, but tensors still know about autograd
+with torch.no_grad():
+    y = model(x)
+
+# 3. inference_mode — stricter and faster
+with torch.inference_mode():
+    y = model(x)
+```
+
+---
+| | Builds graph? | Tensors usable in autograd later? | Speed |
+|---|---|---|---|
+| default | yes | yes | baseline |
+| `no_grad()` | no | yes (can be re-enabled) | faster |
+| `inference_mode()` | no | **no** (version counter not bumped) | **fastest** |
+
+---
+
+```python
 model.eval()                        # dropout off, BatchNorm uses its running stats
 with torch.inference_mode():        # no autograd graph: less memory, less overhead
     y = model(x)
 ```
 
-- ⚠️ Forget `model.eval()` and the outputs change from call to call (dropout) or with the batch (BatchNorm)
-- `torch.inference_mode()` is a stricter, faster `torch.no_grad()`
-- 🧪 Every benchmark today uses both
-
-
+> **`model.eval()`** makes the model *behave* correctly at inference (no dropout, fixed BatchNorm stats).
+> **`torch.inference_mode()`** makes PyTorch *stop wasting memory and time* on autograd.
+> **They are independent, and benchmarks need both** — one for correctness, one for performance.
 
 ---
 
