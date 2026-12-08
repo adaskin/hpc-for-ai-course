@@ -3,6 +3,7 @@ Week 12 - generate the slide figures (SVG) into ../img/.
 
 Run:  python make_figures.py                 # writes ../img/w12-*.svg
       python make_figures.py --png DIR       # also writes PNG previews into DIR
+      python make_figures.py w12-pipeline    # only the figures named
 
 All figures are drawn by this script (no third-party images). They are schematic, except
 w12-loss-scaling (computed like 05_float_formats.py) and w12-zero-stages (the ZeRO formulas).
@@ -124,24 +125,24 @@ def fig_zero_stages():
 
 def fig_pipeline():
     """GPipe schedule on 4 GPUs: one big batch (M=1) vs 4 micro-batches (M=4). Same time axis."""
-    P = 4
+    S = 4                                            # pipeline stages
     fig, axes = plt.subplots(2, 1, figsize=(10.5, 4.6))
     for ax, M, title in [(axes[0], 1, "one batch (M = 1): each GPU idle 3/4 of the time, 32 time units"),
-                         (axes[1], 4, "4 micro-batches (M = 4): idle (P-1)/(M+P-1) = 3/7 = 43%, 14 time units")]:
-        T = 2 * (M + P - 1)
+                         (axes[1], 4, "4 micro-batches (M = 4): idle (S-1)/(M+S-1) = 3/7 = 43%, 14 time units")]:
+        T = 2 * (M + S - 1)
         unit = 4 / M                                 # a micro-batch of 1/M of the batch takes 1/M of the time
-        for g in range(P):
-            y = P - 1 - g
+        for g in range(S):
+            y = S - 1 - g
             ax.add_patch(Rectangle((0, y + 0.08), T * unit, 0.84, fc=GRAY_L, ec="none"))
             for m in range(M):
                 tf = g + m                           # forward of micro-batch m on GPU g
                 ax.add_patch(Rectangle((tf * unit, y + 0.08), unit, 0.84, fc=BLUE_L, ec=BLUE, lw=1))
                 ax.text((tf + 0.5) * unit, y + 0.5, f"F{m}", ha="center", va="center", fontsize=8.5)
-                tb = (M + P - 1) + (P - 1 - g) + (M - 1 - m)
+                tb = (M + S - 1) + (S - 1 - g) + (M - 1 - m)
                 ax.add_patch(Rectangle((tb * unit, y + 0.08), unit, 0.84, fc=ORANGE_L, ec=ORANGE, lw=1))
                 ax.text((tb + 0.5) * unit, y + 0.5, f"B{m}", ha="center", va="center", fontsize=8.5)
             ax.text(-0.3, y + 0.5, f"GPU {g}", ha="right", va="center", fontsize=10)
-        ax.set_xlim(-3.2, 35.5); ax.set_ylim(-0.1, P + 0.1); ax.axis("off")
+        ax.set_xlim(-3.2, 35.5); ax.set_ylim(-0.1, S + 0.1); ax.axis("off")
         ax.set_title(title, fontsize=10.5, loc="left", color=INK)
         ax.text(T * unit + 0.3, 2.0, "optimizer\nstep", fontsize=8.5, color=GRAY, va="center")
     axes[1].text(20, 2.0, "grey = idle (the bubble)", fontsize=9.5, color=GRAY, va="center")
@@ -273,11 +274,14 @@ if __name__ == "__main__":
     OUT.mkdir(parents=True, exist_ok=True)
     if png:
         png.mkdir(parents=True, exist_ok=True)
+    only = [a for a in sys.argv[1:] if a in FIGS]       # e.g. python make_figures.py w12-pipeline
     for name, fn in FIGS.items():
+        if only and name not in only:
+            continue
         fig = fn()
         for t in fig.findobj(matplotlib.text.Text):      # slides are viewed from afar: bigger text
             t.set_fontsize(t.get_fontsize() * TEXT_SCALE.get(name, 1.3))
-        fig.savefig(OUT / f"{name}.svg", format="svg")
+        fig.savefig(OUT / f"{name}.svg", format="svg", metadata={"Date": None})
         if png:
             fig.savefig(png / f"{name}.png", dpi=110)
         plt.close(fig)

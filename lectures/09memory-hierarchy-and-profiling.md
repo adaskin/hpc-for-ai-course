@@ -204,7 +204,7 @@ Week 8     writing kernels            indexing, bounds, launches, transfers
 Week 9     making kernels FAST        ← TODAY
 Week 10    feeding the GPU            DataLoader pipelines
 Week 11–12 many GPUs                  DDP, model parallelism
-Week 13    deployment                 torch.compile
+Week 13    fast inference             torch.compile, KV cache
 ```
 
 ---

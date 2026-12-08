@@ -78,7 +78,7 @@ These are not five interchangeable buttons. Each solves a different bottleneck, 
  ZeRO 1 → 2 → 3: shard optimizer states → + gradients → + parameters (= FSDP)
 ```
 
-- 🫧 Pipeline bubble $\frac{P-1}{M+P-1}$ · ✂️ tensor parallel needs NVLink
+- 🫧 Pipeline bubble $\frac{S-1}{M+S-1}$ (S stages, M micro-batches) · ✂️ tensor parallel needs NVLink
 - 🗜️ INT8 was **4× smaller** always, but **faster only with `torch.compile`**: today we see why
 
 
@@ -111,7 +111,9 @@ One user, a 0.5 B-parameter model in fp16 on a T4, generating one token:
  batch 32:  read 1 GB of weights  ->  32 tokens      up to about 32x, ideally
 ```
 
-> 🔗 This is why serving systems batch, and why INT8 (fewer bytes) can speed up generation. The batch-32 figure is an idealised memory-bound estimate; compute, attention, scheduling, and communication reduce the real gain.
+- Batch 32 ≈ 32 FLOP/byte, still below the fp16 ridge (65 TFLOP/s ÷ 320 GB/s ≈ 200). Only **weight** reads are shared: each user's **KV cache** (later today) is read separately
+
+> 🔗 Why serving systems batch, and why INT8 speeds up generation.
 
 
 ---
@@ -611,7 +613,7 @@ This distinction prevents three common misunderstandings:
 | “ONNX runs my model.” | An engine such as **ONNX Runtime** executes the graph. |
 | “ONNX is always faster than PyTorch.” | The same model may be faster, slower, or unchanged; benchmark it. |
 | “Exporting changes the learning algorithm.” | Export captures the trained inference computation; it does not retrain the model. |
-| “An ONNX file works everywhere without checks.” | The runtime must support the model's operators, opset, shapes, and data types. |
+| “An ONNX file works everywhere without checks.” | The runtime must support the model's operators, opset (operator-set version), shapes, and data types. |
 | “I no longer need to validate outputs.” | Always compare exported outputs with the original model on representative inputs. |
 
 The original model remains useful as the correctness reference. Keep the export script and dependency versions with the generated file.
@@ -893,7 +895,7 @@ onnxrt = lambda x: session.run(None, {in_name: x.numpy()})[0]
 
 - All three outputs agree within `rtol = atol = 1e-4`; this is a numerical tolerance, not bit-for-bit equality
 - These are CPU results on one shared container. Do not assume the same ranking on a GPU
-- ONNX export took 1.5 s; the file is 2.1 MB
+- ONNX export took 1.5 s; the file is 2.1 MiB
 
 
 ---
@@ -1005,7 +1007,7 @@ Caching exchanges memory for less repeated computation. It does not make attenti
 
 ---
 
-## 🛠️ A KV cache in four lines
+## 🛠️ The KV cache in code: the core lines
 
 ```python
 def forward(self, x, cache=None):
@@ -1044,6 +1046,35 @@ Tiny decoder (3.9 M parameters, 4 layers), prompt 32, 480 new tokens, CPU:
 
 
 ---
+## 🤔 Question: same size, four times less cache?
+
+| Model | Layers | Attention heads | Head width | KV cache per token (fp16) |
+|---|---:|---:|---:|---:|
+| Llama-2-7B | 32 | 32 | 128 | **512 KiB** |
+| Llama-3-8B | 32 | 32 | 128 | **128 KiB** |
+
+Same number of layers, same number of attention heads, similar size.
+
+**Question:** why does Llama-3-8B store **4× less** cache per token? To answer it we need one more word of attention vocabulary: **heads**.
+
+
+---
+
+## Attention heads, and sharing them (GQA)
+
+- **Heads:** attention runs as **H** small attentions in parallel. Each head has its own Q, K and V vectors of width $D_{head} = D / H$ (Llama: 4096 / 32 = 128), so each head can look for a different pattern
+- **Multi-head attention (MHA):** every query head has its own key/value head: $H_{kv} = H$ (Llama-2-7B: 32)
+- **Grouped-query attention (GQA):** a group of query heads **shares** one key/value head: $H_{kv} < H$ (Llama-3-8B: 32 query heads, **8** key/value heads)
+
+```text
+MHA:   q1 q2 q3 q4              GQA:   q1 q2 q3 q4
+       k1 k2 k3 k4                     k1    k2       one K/V head per 2 query heads
+```
+
+**Answer:** the cache stores K and V for each **key/value** head: 32 → 8 heads is **4× less** cache.
+
+
+---
 ## KV-cache memory: one worked calculation
 
 For one sequence and FP16/BF16 storage:
@@ -1052,7 +1083,7 @@ $$\text{bytes/token} = 2 \times L \times H_{kv} \times D_{head} \times 2$$
 
 - first `2`: one tensor for **K** and one for **V**;
 - `L`: number of layers;
-- `H_kv`: number of key/value heads;
+- `H_kv`: number of key/value heads (previous slide);
 - `D_head`: dimensions per head;
 - final `2`: bytes per 16-bit value.
 
@@ -1086,9 +1117,20 @@ For one sequence, bytes per token $= 2 \times \text{layers} \times \text{KV head
 
 ---
 
+## 🤔 Question: the request that finished early
+
+A server decodes **8 requests** together (8 "slots"). One request needs **9** output tokens, another needs **473**. The batch keeps running until its **longest** request is done.
+
+**Question:** what does the slot of the 9-token request do for the other 464 steps? What would you change?
+
+
+---
+
 ## 🖼️ Static vs continuous batching
 
-![h:450](img/w13-continuous-batching.svg)
+![h:400](img/w13-continuous-batching.svg)
+
+> **Answer:** with static batching the slot sits empty. **Continuous batching** gives it to a waiting request after every decode step.
 
 
 ---
@@ -1224,7 +1266,7 @@ At every step, verify correctness and measure the full request path. The best de
 
 ## 🎓 Project 2, Track B: optimising inference
 
-Topics in the brief: weight quantisation · `torch.compile` · KV-cache size · static vs dynamic batching · continuous batching (check T4 support) · speculative decoding · prompt and generation length
+Topics in the brief: weight quantisation · `torch.compile` · KV-cache size · static vs dynamic batching · continuous batching (check T4 support) · speculative decoding (a small draft model proposes tokens; the big model checks them in one pass) · prompt and generation length
 
 **Measure like today:**
 
@@ -1283,7 +1325,7 @@ cp.ElementwiseKernel("float32 x", "float32 y", "float z = 2.0f * x + 1.0f; y = .
 
 The maths is the same in all of them. What changes is **who computes the index**: you, or the tool.
 
-> All seven read the **same** GPU tensor without copying (DLPack). Full code: `week13/06_compare_backends.py`.
+> All seven share the **same** GPU tensor, no copies (**DLPack**: a standard for sharing GPU arrays). Code: `week13/06_compare_backends.py`.
 
 
 ---
@@ -1357,7 +1399,7 @@ Our arithmetic, not a measurement: 16 M floats (≈ 16.8 million) at the T4's 32
 | CuPy elementwise | NVRTC for `compute_75` | builds |
 | CuPy arrays | not run (needs a GPU) | |
 
-- Errors against eager PyTorch on 4 096 floats; about 1e-6 is fp32 rounding
+- **NVRTC** is CUDA's runtime compiler, the one CuPy uses; errors are against eager PyTorch on 4 096 floats (about 1e-6 is fp32 rounding)
 - **Lab:** run `06_compare_backends.py` on a Colab T4 and fill in the ms column
 
 
@@ -1424,7 +1466,7 @@ On Colab (Runtime → T4 GPU): `pip install cupy-cuda12x numba-cuda`, then run b
 
 - `06_compare_backends.py` on the T4: fill in the ms column of the bytes-to-milliseconds slide. What fraction of 320 GB/s does your fastest kernel reach?
 - `03_kv_cache.py --new 960`: how does ms per token grow without the cache?
-- From the KV table: how many 2 048-token users fit in the KV cache of Llama-3-8B on a 24 GB GPU after 16 GB of fp16 weights?
+- From the KV table: how many 2 048-token users fit in the KV cache of Llama-3-8B on a 24 GiB GPU after 16 GiB of fp16 weights?
 - Report Python, PyTorch, ONNX Runtime versions and GPU / CPU model
 
 
