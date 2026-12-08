@@ -139,7 +139,7 @@ def fig_prefill_decode():
             color=BLUE)
     ax.text(19.5, 1.6, "one token per step, all weights read every step: memory-bound",
             ha="center", va="center", fontsize=11.5, color=ORANGE)
-    ax.text(3.7, 8.4, "time to first\ntoken (TTFT)", ha="center", fontsize=12, color=INK)
+    ax.text(3.7, 7.8, "time to first\ntoken (TTFT)", ha="center", va="bottom", fontsize=12, color=INK)
     ax.text(19.5, 8.6, "time per output token (TPOT)", ha="center", fontsize=12, color=INK)
     return fig
 
@@ -268,7 +268,7 @@ def fig_kernel_routes():
 def fig_deploy_path():
     """The deployment path from a trained model to a user, and where today's tools sit."""
     fig, ax = blank((10.5, 3.7), (0, 32), (0.2, 11.6))
-    stages = [("train", "weights + code\n(model.pt)", "Weeks 10-12", GRAY, GRAY_L),
+    stages = [("train", "weights + code\n(model.pt)", "Weeks 10-12:\nDDP, FSDP", GRAY, GRAY_L),
               ("optimise", "compile,\nquantise", "torch.compile,\nTriton, INT8", BLUE, BLUE_L),
               ("package", "keep PyTorch,\nor export a file", "ONNX export", PURPLE, PURPLE_L),
               ("run", "an engine\nruns it", "ONNX Runtime,\nTensorRT", GREEN, GREEN_L),
@@ -282,7 +282,7 @@ def fig_deploy_path():
         ax.text(x + w / 2, 2.9, today, ha="center", va="center", fontsize=9.8, color=ec, weight="bold")
         if k < 4:
             arrow(ax, x + w + 0.08, 7.3, x + w + g - 0.08, 7.3)
-    ax.text(16, 4.5, "where this course covers it", ha="center", va="center", fontsize=9.8, color=GRAY)
+    ax.text(16, 4.5, "tools for each stage", ha="center", va="center", fontsize=9.8, color=GRAY)
     ax.text(16, 10.9, "deployment: put a trained model where users can call it", ha="center",
             fontsize=12.5, color=INK)
     ax.text(16, 0.9, "where it runs:  cloud GPU  ·  CPU server  ·  phone or edge device", ha="center",

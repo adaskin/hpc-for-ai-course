@@ -1,6 +1,6 @@
 ## Week 13: fast inference
 
-Slides: `../13inference-optimisation.md` (Marp). The deck covers the syllabus topic "Inference Optimisation & Serving": why inference is different from training, `torch.compile` (TorchDynamo and TorchInductor, fusion, graph breaks, recompiles, modes), writing GPU kernels in Triton, exporting to ONNX and running it with ONNX Runtime, TensorRT (conceptual), and LLM serving (prefill and decode, the KV cache, continuous batching, vLLM and PagedAttention). It ends with one element-wise kernel written with every GPU tool of the course (eager PyTorch, `torch.compile`, CuPy, Numba CUDA, CUDA C++, Triton). It follows the official *Introduction to torch.compile* and *Export a PyTorch model to ONNX* tutorials, the `torch.compile` docstring, the TensorRT *Quick Start Guide*, the vLLM blog post, the vLLM docs, and Triton's *Introduction*, *Vector Addition* tutorial and debugging guide.
+Slides: `../13inference-optimisation.md` (Marp). The deck covers the syllabus topic "Inference Optimisation & Serving": why inference is different from training, the deployment path and ML compilers, `torch.compile` (TorchDynamo and TorchInductor, fusion, graph breaks, recompiles, modes), writing GPU kernels in Triton, exporting to ONNX and running it with ONNX Runtime, TensorRT (conceptual), and LLM serving (prefill and decode, the KV cache, continuous batching, vLLM and PagedAttention). It ends with one element-wise kernel written with every GPU tool of the course (eager PyTorch, `torch.compile`, CuPy, Numba CUDA, CUDA C++, Triton). It follows the official *Introduction to torch.compile* and *Export a PyTorch model to ONNX* tutorials, the `torch.compile` docstring, the TensorRT *Quick Start Guide*, the vLLM blog post, the vLLM docs, and Triton's *Introduction*, *Vector Addition* tutorial and debugging guide.
 
 ## Scripts
 
@@ -14,7 +14,7 @@ All scripts run on a CPU. Run them from this directory. Without a GPU, `05` and 
 | `04_batching_sim.py` | continuous batching | a simulation of static vs continuous batching (throughput, slot use, waiting time); no model |
 | `05_triton_kernels.py` | Triton | which program writes which element (10 elements, block 4), the official vector-add kernel, and our running example as one Triton kernel, checked against PyTorch; on a GPU also timed against eager and `torch.compile` with `triton.testing.do_bench` |
 | `06_compare_backends.py` | one kernel, every GPU tool | `y = gelu(2x + 1) * sigmoid(x)` in eager PyTorch, `torch.compile`, CuPy arrays, CuPy `ElementwiseKernel`, Numba CUDA, CUDA C++ (`cupy.RawKernel`) and Triton: max error vs eager, and on a GPU the median time, GB/s and speed-up |
-| `make_figures.py` | all | regenerates the nine `../img/w13-*.svg` figures (`--png DIR` for previews; name figures to draw only those) |
+| `make_figures.py` | all | regenerates the nine self-drawn `../img/w13-*.svg` figures (the two `w13-nv-*.svg` figures are NVIDIA's; see `../img/CREDITS.md`) (`--png DIR` for previews; name figures to draw only those) |
 
 ## Lab
 
@@ -42,7 +42,7 @@ pip install cupy-cuda12x                                      # 06 on a GPU only
 | Inductor writes C++/OpenMP on CPU | seen in the generated code (`01`); Triton on GPU is from the docstring, **not run** here |
 | ONNX export and ONNX Runtime code, "a flexible open standard format" | read on the official *Export a PyTorch model to ONNX* tutorial; the dynamic batch export ran in `02` |
 | Execution provider names and the priority-order behaviour | ONNX Runtime documentation, from memory (only `CPUExecutionProvider` was available here) |
-| TensorRT quotes | read on the TensorRT *Quick Start Guide*; **not run** |
+| TensorRT quotes and the two NVIDIA figures | read on the TensorRT *Quick Start Guide*; **not run** |
 | vLLM quotes (24x / 3.5x, 60–80% waste, under 4%, 1.7 GB for LLaMA-13B, PagedAttention as paging) | read on the vLLM blog post (June 2023) |
 | vLLM feature list and offline example | read on the vLLM docs front page and quickstart; **not run** (needs an NVIDIA GPU) |
 | "The idle chatbot" arithmetic (1 GB read per token, 3 ms, 0.015 ms) | **our arithmetic** with T4 data-sheet numbers (320 GB/s, 65 TFLOP/s fp16) |
