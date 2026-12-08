@@ -14,7 +14,7 @@ All scripts run on a CPU. Run them from this directory. Without a GPU, `05` and 
 | `04_batching_sim.py` | continuous batching | a simulation of static vs continuous batching (throughput, slot use, waiting time); no model |
 | `05_triton_kernels.py` | Triton | which program writes which element (10 elements, block 4), the official vector-add kernel, and our running example as one Triton kernel, checked against PyTorch; on a GPU also timed against eager and `torch.compile` with `triton.testing.do_bench` |
 | `06_compare_backends.py` | one kernel, every GPU tool | `y = gelu(2x + 1) * sigmoid(x)` in eager PyTorch, `torch.compile`, CuPy arrays, CuPy `ElementwiseKernel`, Numba CUDA, CUDA C++ (`cupy.RawKernel`) and Triton: max error vs eager, and on a GPU the median time, GB/s and speed-up |
-| `make_figures.py` | all | regenerates the eight `../img/w13-*.svg` figures (`--png DIR` for previews; name figures to draw only those) |
+| `make_figures.py` | all | regenerates the nine `../img/w13-*.svg` figures (`--png DIR` for previews; name figures to draw only those) |
 
 ## Lab
 

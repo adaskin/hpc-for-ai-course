@@ -265,15 +265,41 @@ def fig_kernel_routes():
     return fig
 
 
+def fig_deploy_path():
+    """The deployment path from a trained model to a user, and where today's tools sit."""
+    fig, ax = blank((10.5, 3.7), (0, 32), (0.2, 11.6))
+    stages = [("train", "weights + code\n(model.pt)", "Weeks 10-12", GRAY, GRAY_L),
+              ("optimise", "compile,\nquantise", "torch.compile,\nTriton, INT8", BLUE, BLUE_L),
+              ("package", "keep PyTorch,\nor export a file", "ONNX export", PURPLE, PURPLE_L),
+              ("run", "an engine\nruns it", "ONNX Runtime,\nTensorRT", GREEN, GREEN_L),
+              ("serve", "batch users,\nschedule, API", "KV cache,\nbatching, vLLM", ORANGE, ORANGE_L)]
+    w, g = 5.6, 0.9
+    for k, (name, what, today, ec, fc) in enumerate(stages):
+        x = 0.2 + k * (w + g)
+        box(ax, x, 5.0, w, 4.6, "", fc=fc, ec=ec, lw=1.6)
+        ax.text(x + w / 2, 8.55, name, ha="center", va="center", fontsize=12.5, weight="bold", color=ec)
+        ax.text(x + w / 2, 6.45, what, ha="center", va="center", fontsize=9.8, color=INK)
+        ax.text(x + w / 2, 2.9, today, ha="center", va="center", fontsize=9.8, color=ec, weight="bold")
+        if k < 4:
+            arrow(ax, x + w + 0.08, 7.3, x + w + g - 0.08, 7.3)
+    ax.text(16, 4.5, "where this course covers it", ha="center", va="center", fontsize=9.8, color=GRAY)
+    ax.text(16, 10.9, "deployment: put a trained model where users can call it", ha="center",
+            fontsize=12.5, color=INK)
+    ax.text(16, 0.9, "where it runs:  cloud GPU  ·  CPU server  ·  phone or edge device", ha="center",
+            fontsize=10.5, color=GRAY)
+    return fig
+
+
 TEXT_SCALE = {"w13-fusion": 1.15, "w13-compile-stack": 1.1, "w13-export-paths": 1.1,
               "w13-prefill-decode": 1.3, "w13-continuous-batching": 1.2, "w13-kv-cache": 1.15,
-              "w13-cuda-vs-triton": 1.1, "w13-kernel-routes": 1.15}
+              "w13-cuda-vs-triton": 1.1, "w13-kernel-routes": 1.15, "w13-deploy-path": 1.3}
 
 FIGS = {"w13-fusion": fig_fusion, "w13-compile-stack": fig_compile_stack,
         "w13-export-paths": fig_export_paths, "w13-prefill-decode": fig_prefill_decode,
         "w13-kv-cache": fig_kv_cache, "w13-continuous-batching": fig_continuous_batching,
         "w13-cuda-vs-triton": fig_cuda_vs_triton,
-        "w13-kernel-routes": fig_kernel_routes}
+        "w13-kernel-routes": fig_kernel_routes,
+        "w13-deploy-path": fig_deploy_path}
 
 if __name__ == "__main__":
     png = Path(sys.argv[sys.argv.index("--png") + 1]) if "--png" in sys.argv else None
