@@ -261,13 +261,56 @@ def fig_quantization():
     return fig
 
 
+def fig_collectives():
+    """The three collectives on 4 ranks, with the numbers of week11/01_collectives.py:
+    all_reduce gives the sum everywhere; reduce_scatter + all_gather give the same result."""
+    fig, ax = blank((10.5, 4.3), (-0.2, 33.2), (0.3, 14.2))
+    cw, ch, g = 1.45, 1.3, 0.15
+    xs = [2.6, 10.6, 18.6, 26.6]
+    ys = [9.6 - 2.0 * r for r in range(4)]
+    heads = ["start", "all_reduce", "reduce_scatter", "all_gather"]
+    subs = ["rank r: 10r ... 10r+3", "the sum, everywhere", "rank k: piece k of the sum",
+            "all pieces, everywhere"]
+    uses = ["", "DDP, tensor parallel", "ZeRO-2/3, FSDP:\ngradient shards", "ZeRO-3, FSDP:\nlayer before use"]
+    total = [60, 64, 68, 72]
+    for c, x0 in enumerate(xs):
+        mid = x0 + 2 * cw + 1.5 * g
+        ax.text(mid, 13.4, heads[c], ha="center", fontsize=10.5, weight="bold",
+                color=[GRAY, GREEN, ORANGE, BLUE][c], family="DejaVu Sans Mono")
+        ax.text(mid, 12.15, subs[c], ha="center", fontsize=8.5, color=GRAY)
+        if uses[c]:
+            ax.text(mid, 2.55, uses[c], ha="center", va="center", fontsize=8.5, color=INK)
+        for r, y in enumerate(ys):
+            for k in range(4):
+                x = x0 + k * (cw + g)
+                if c == 0:
+                    box(ax, x, y, cw, ch, str(10 * r + k), fc=GRAY_L, ec=GRAY)
+                elif c == 1:
+                    box(ax, x, y, cw, ch, str(total[k]), fc=GREEN_L, ec=GREEN)
+                elif c == 2:
+                    if k == r:
+                        box(ax, x, y, cw, ch, str(total[k]), fc=ORANGE_L, ec=ORANGE, weight="bold")
+                    else:
+                        box(ax, x, y, cw, ch, "", fc="white", ec=GRAY_L)
+                else:
+                    box(ax, x, y, cw, ch, str(total[k]), fc=BLUE_L, ec=BLUE)
+    for r, y in enumerate(ys):
+        ax.text(1.2, y + ch / 2, f"rank {r}", ha="center", va="center", fontsize=9.5, color=INK)
+    for x0, x1 in ((xs[0], xs[1]), (xs[2], xs[3])):
+        arrow(ax, x0 + 4 * cw + 3 * g + 0.25, 6.6, x1 - 0.25, 6.6)
+    ax.plot([xs[2] - 0.9, xs[2] - 0.9], [3.3, 13.9], color=GRAY_L, lw=1.2)
+    ax.text(16.5, 0.9, "reduce_scatter, then all_gather  =  all_reduce  (same result)",
+            ha="center", fontsize=10, color=INK)
+    return fig
+
+
 TEXT_SCALE = {"w12-zero-stages": 1.35, "w12-pipeline": 1.25, "w12-split-three-ways": 1.12,
-              "w12-tensor-parallel": 1.1}
+              "w12-tensor-parallel": 1.1, "w12-collectives": 1.55}
 
 FIGS = {"w12-split-three-ways": fig_split_three_ways, "w12-zero-stages": fig_zero_stages,
         "w12-pipeline": fig_pipeline, "w12-tensor-parallel": fig_tensor_parallel,
         "w12-float-formats": fig_float_formats, "w12-loss-scaling": fig_loss_scaling,
-        "w12-quantization": fig_quantization}
+        "w12-quantization": fig_quantization, "w12-collectives": fig_collectives}
 
 if __name__ == "__main__":
     png = Path(sys.argv[sys.argv.index("--png") + 1]) if "--png" in sys.argv else None

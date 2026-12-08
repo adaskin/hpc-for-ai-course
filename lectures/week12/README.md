@@ -18,7 +18,7 @@ Everything runs on a CPU; the distributed scripts start their own processes with
 | `08_read_ds_config.py` + `ds_config.json` | DeepSpeed config | explains each key, checks the batch-size rule, estimates memory per ZeRO stage (DeepSpeed not needed) |
 | `09_zero3_trace.py` | ZeRO-3 trace | `fully_shard` (= ZeRO-3) on 2 processes under `torch.profiler`; writes `trace_rank*.json` for https://ui.perfetto.dev |
 | `dist_utils.py` | all | `launch` and small helpers (copied from Week 11) |
-| `make_figures.py` | all | regenerates the seven `../img/w12-*.svg` figures (`--png DIR` for previews) |
+| `make_figures.py` | all | regenerates the eight `../img/w12-*.svg` figures (`--png DIR` for previews) |
 
 ## Lab
 

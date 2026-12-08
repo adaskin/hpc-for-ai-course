@@ -67,6 +67,56 @@ We will build each idea from the limitation of the previous one. The code is the
 
 ---
 
+<!-- _class: lead -->
+
+# 🔁 Review: three ideas we need today
+
+
+---
+
+## 🧮 Review: compute-bound or memory-bound? (Weeks 6, 9)
+
+![h:360](img/w09-roofline.svg)
+
+- $\text{arithmetic intensity} = \frac{\text{FLOPs}}{\text{bytes moved}}$; T4 ridge ≈ **25 FLOP/byte** (fp32)
+- Left of the ridge the GPU **waits for memory**: fewer bytes per number (fp16, int8) = faster. That is the second half of today
+
+
+---
+
+## 🏋️ Review: one training step, and what it keeps in memory
+
+```python
+model = Net().cuda()                            # parameters:              P numbers
+opt = torch.optim.Adam(model.parameters())      # momentum + variance:    2P numbers
+for x, y in loader:
+    loss = loss_fn(model(x), y)                 # forward: activations saved for backward
+    loss.backward()                             # gradients:               P numbers
+    opt.step()                                  # update: uses all of the above
+    opt.zero_grad()
+```
+
+- In fp32: 4 + 4 + 8 = **16 bytes per parameter**, before activations (Week 11)
+- Parameters, gradients and Adam states are the **model states**: the first half of today shares them between GPUs
+
+
+---
+
+## 📡 Review: the collectives (Week 11)
+
+![h:330](img/w12-collectives.svg)
+
+```python
+dist.all_reduce(t)                           # every rank: the sum
+dist.reduce_scatter_tensor(piece, t)         # rank k: piece k of the sum
+dist.all_gather_into_tensor(full, piece)     # every rank: all the pieces
+```
+
+> Numbers from `week11/01_collectives.py`. ZeRO, FSDP and tensor parallelism use all three.
+
+
+---
+
 ## 🔁 Last week: data parallelism
 
 ```text
@@ -82,7 +132,7 @@ We will build each idea from the limitation of the previous one. The code is the
 ```
 
 - ➗ Mean of the shard gradients = gradient of the whole batch
-- 💍 Ring all-reduce: about $2S$ bytes per GPU, almost independent of N
+- 💍 Ring all-reduce: each GPU sends about **2 × the gradient size**, almost independent of N
 - 🧾 The bill: **16 bytes per parameter**; DDP keeps all of it on every GPU, FSDP keeps 1/N
 
 
@@ -515,6 +565,30 @@ rank 0, 3 steps, width 512: selected events (CPU time, ms)
 
 ---
 
+## 📌 Summary: ZeRO and DeepSpeed
+
+Running example: P = 1 B, Adam, mixed precision, N = 4 GPUs. **GB per GPU:**
+
+```text
+             16-bit weights   16-bit grads   fp32 master + Adam    total
+DDP                2               2               12               16
+ZeRO-1             2               2                3                7
+ZeRO-2             2               0.5              3                5.5
+ZeRO-3 (=FSDP)     0.5             0.5              3                4
+ZeRO-3 + offload   0.5             0.5              0 (in CPU RAM)   1
+```
+
+```python
+engine, _, _, _ = deepspeed.initialize(model=model, model_parameters=model.parameters(),
+                                       config="ds_config.json")    # the stage is in the config
+loss = engine(batch); engine.backward(loss); engine.step()
+```
+
+- 📡 ZeRO-1/2 send about what DDP sends, ZeRO-3 about 1.5×; offload pays in PCIe time
+
+
+---
+
 <!-- _class: lead -->
 
 # 🚰 Pipeline parallelism
@@ -637,6 +711,28 @@ rank 0: holds 1088 parameters; max |grad_pipeline - grad_single| = 3.7e-09
 
 ---
 
+## 📌 Summary: pipeline parallelism
+
+```text
+S = 4 stages (GPUs), M = 4 micro-batches, forward pass only
+GPU 0   F0 F1 F2 F3 .  .  .
+GPU 1   .  F0 F1 F2 F3 .  .
+GPU 2   .  .  F0 F1 F2 F3 .
+GPU 3   .  .  .  F0 F1 F2 F3          "." = idle = the bubble
+```
+
+- Each GPU stores **only its layers** and sends **activations** to the next GPU: works across machines
+- Bubble $\frac{S-1}{M+S-1}$: S = 4, M = 4 → **43%**; M = 32 → **8.6%**
+- 1F1B: same bubble, but at most **S** micro-batches of activations in memory
+
+```python
+schedule = ScheduleGPipe(stage, n_microbatches=4, loss_fn=loss_fn)   # or Schedule1F1B
+schedule.step(x)          # first stage feeds the input; the last one passes target=y
+```
+
+
+---
+
 <!-- _class: lead -->
 
 # ✂️ Tensor parallelism (Megatron-style)
@@ -753,6 +849,27 @@ parallelize_module(
 - It should run "within a fast communication channel, such as NVLink"
 
 > Abridged from the official PyTorch *Tensor Parallel* tutorial.
+
+
+---
+
+## 📌 Summary: tensor parallelism
+
+```text
+         W1 split by COLUMNS          W2 split by ROWS
+GPU 0    x ─► x·A1 ─► GELU ─────────► ·B1 ─┐
+                                           ├─► all-reduce (sum) ─► y on both GPUs
+GPU 1    x ─► x·A2 ─► GELU ─────────► ·B2 ─┘
+         no communication until here       ONE all-reduce per MLP in the forward pass
+```
+
+- Each GPU stores **half of every weight matrix** and does half of its FLOPs
+- One all-reduce per MLP in the forward pass, one more in the backward pass: needs **NVLink**, so keep it inside one machine
+
+```python
+parallelize_module(block, tp_mesh, {"feed_forward.w1": ColwiseParallel(),
+                                    "feed_forward.w2": RowwiseParallel()})
+```
 
 
 ---
@@ -886,7 +1003,7 @@ A gradient is **1e-8**. The smallest positive fp16 number is about **6e-8**, so 
 
 ![h:380](img/w12-loss-scaling.svg)
 
-> **Answer:** multiply the loss by a scale $S$, so every gradient is $S$ times bigger; divide by $S$ before the update. Illustrative gradient sizes; orange = fp16 subnormals (few bits left).
+> **Answer:** multiply the loss by a **scale factor** (`scale`), so every gradient is `scale` times bigger; divide by `scale` before the update. Illustrative gradient sizes; orange = fp16 subnormals (few bits left).
 
 
 ---
@@ -894,11 +1011,11 @@ A gradient is **1e-8**. The smallest positive fp16 number is about **6e-8**, so 
 
 Suppose a tiny gradient is `g = 1e-8`, and our FP16 representation would round it to zero.
 
-1. Choose a scale, for example `S = 1024`.
-2. Compute the scaled loss: `S × loss`.
-3. Backpropagation produces `S × g = 1.024e-5`, which is easier to represent.
-4. Before the optimiser update, divide the gradient by `S` to recover the correct scale.
-5. If gradients contain `inf` or `NaN`, skip the update and reduce `S`.
+1. Choose a scale, for example `scale = 1024`.
+2. Compute the scaled loss: `scale × loss`.
+3. Backpropagation produces `scale × g = 1.024e-5`, which is easier to represent.
+4. Before the optimiser update, divide the gradient by `scale` to recover the correct size.
+5. If gradients contain `inf` or `NaN`, skip the update and reduce `scale`.
 
 The scale does **not** make the true gradient larger; it temporarily moves computation into a representable range.
 
@@ -915,11 +1032,11 @@ The scale does **not** make the true gradient larger; it temporarily moves compu
 | cast directly | **27.4%** | 0% |
 | scaled by $2^{16}$ = 65 536, then cast | **0.0%** | 0.0% |
 
-`GradScaler` picks $S$ for you, **dynamically** (defaults in PyTorch 2.15):
+`GradScaler` picks `scale` for you, **dynamically** (defaults in PyTorch 2.15):
 
-- starts at $S = 65\,536$
-- `inf`/`NaN` in the gradients: **skip** the step, halve $S$
-- 2000 good steps in a row: double $S$
+- starts at `scale` = 65 536
+- `inf`/`NaN` in the gradients: **skip** the step, halve `scale`
+- 2000 good steps in a row: double `scale`
 
 > AMP recipe: "Gradient scaling helps prevent gradients with small magnitudes from flushing to zero ("underflowing")".
 
@@ -977,9 +1094,9 @@ for epoch in range(epochs):
         with torch.autocast(device_type=device, dtype=torch.float16, enabled=use_amp):
             output = net(input)
             loss = loss_fn(output, target)
-        scaler.scale(loss).backward()     # backward on loss × S
+        scaler.scale(loss).backward()     # backward on loss × scale
         scaler.step(opt)                  # unscale; skip if inf/NaN
-        scaler.update()                   # adjust S
+        scaler.update()                   # adjust scale
         opt.zero_grad()
 ```
 
@@ -1055,6 +1172,33 @@ Small CNN, batch 64, 200 steps, 4 CPU threads with AMX (`06_amp_train.py`):
 | 🤗 Accelerate | `Accelerator(mixed_precision="bf16")` |
 
 - 🧾 Back to the ZeRO bill: the **2 + 2** bytes are the 16-bit copies; the **12** fp32 bytes are what keeps training stable
+
+
+---
+
+## 📌 Summary: mixed precision
+
+```text
+fp32 master weights
+  │  copy to 16 bits
+  ▼
+forward + backward in fp16 / bf16 (Tensor Cores); fp16 uses loss × scale
+  │
+  ▼
+16-bit gradients ─► unscale (÷ scale) ─► fp32 optimizer step ─► new fp32 master weights
+```
+
+| | fp16 | bf16 |
+|---|---|---|
+| range | small: tiny gradients become 0 | same as fp32 |
+| `GradScaler` | **needed** | not needed |
+| on a T4 (Colab) | ✅ Tensor Cores | ❌ (A100, H100, ...) |
+
+```python
+with torch.autocast("cuda", dtype=torch.float16):      # a dtype per operation
+    loss = loss_fn(model(x), y)
+scaler.scale(loss).backward(); scaler.step(opt); scaler.update()
+```
 
 
 ---
@@ -1261,6 +1405,26 @@ MLP 256 → 1024 → 1024 → 1024 → 10 on a synthetic 10-class task (noisy cl
 
 
 ---
+
+## 📌 Summary: 8-bit numbers
+
+```text
+weights            [-1.0,  0.0,  0.5,  2.54]       scale = max|w| / 127 = 0.02
+q = round(w/scale) [ -50,    0,   25,   127]       1 byte each instead of 4
+w ≈ q × scale      [-1.0,  0.0,  0.5,  2.54]       error at most scale / 2
+```
+
+| | FP8 | INT8 |
+|---|---|---|
+| mainly for | **training** | **inference** |
+| hardware | H100, B200 (not the T4) | most GPUs and CPUs |
+| in PyTorch | Transformer Engine | torchao `quantize_` |
+
+- 🎯 One **scale per channel** keeps an outlier row from ruining the rest
+- ⚡ 4× smaller always; **faster** only with a fused int8 kernel (`torch.compile`)
+
+
+---
 ## Choose a technique from the bottleneck
 
 | Observation | First technique to investigate |
@@ -1355,6 +1519,27 @@ If any answer is unclear, revisit the corresponding diagram before running the s
 - `01_pipeline_schedule.py --stages 8`: the smallest M with a bubble under 10% for S = 8
 - `08_read_ds_config.py --params 7e9 --gpus 8`: which ZeRO stage fits a 40 GB GPU **and leaves at least 8 GB for activations**?
 - Report Python, PyTorch and GPU / CPU model
+
+
+---
+
+## 🧭 The whole lecture on one slide
+
+```text
+Training does not fit, or is too slow. What is too big?
+
+  the model states (16 B/param) ──► ZeRO-1/2/3, FSDP, offload        (DeepSpeed)
+  the stack of layers            ──► pipeline: S stages, M micro-batches
+  one layer                      ──► tensor parallel, inside one machine
+  the bytes per number           ──► bf16 / fp16 (AMP) ─► FP8 ─► INT8
+
+Combine the splits: tensor × pipeline × data = 3D parallelism
+```
+
+**The running example (P = 1 B, N = 4 GPUs):**
+
+- Training: DDP **16 GB** per GPU → ZeRO-3 **4 GB** → ZeRO-3 + offload **1 GB**
+- Inference weights: fp32 4 GB → fp16 **2 GB** → INT8 **1 GB**
 
 
 ---
