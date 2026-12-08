@@ -270,7 +270,7 @@ def fig_deploy_path():
     fig, ax = blank((10.5, 3.7), (0, 32), (0.2, 11.6))
     stages = [("train", "weights + code\n(model.pt)", "Weeks 10-12:\nDDP, FSDP", GRAY, GRAY_L),
               ("optimise", "compile,\nquantise", "torch.compile,\nTriton, INT8", BLUE, BLUE_L),
-              ("package", "keep PyTorch,\nor export a file", "ONNX export", PURPLE, PURPLE_L),
+              ("package", "keep PyTorch,\nor export a file", "torch.export,\nONNX export", PURPLE, PURPLE_L),
               ("run", "an engine\nruns it", "ONNX Runtime,\nTensorRT", GREEN, GREEN_L),
               ("serve", "batch users,\nschedule, API", "KV cache,\nbatching, vLLM", ORANGE, ORANGE_L)]
     w, g = 5.6, 0.9
@@ -290,16 +290,53 @@ def fig_deploy_path():
     return fig
 
 
+def fig_deploy_targets():
+    """One trained model, five roads: torch.compile (just in time) or torch.export (ahead of time)."""
+    fig, ax = blank((10.5, 4.6), (0, 32), (-1.2, 13.4))
+    cols = [(6.0, 5.4), (13.0, 5.6), (20.2, 3.2), (25.0, 6.8)]
+    for (x, w), head in zip(cols, ["capture", "compile or convert", "file you ship", "where it runs"]):
+        ax.text(x + w / 2, 12.9, head, ha="center", va="center", fontsize=10.5, color=GRAY, weight="bold")
+    box(ax, 0.1, 5.2, 4.4, 2.8, "trained\nPyTorch\nmodel", fc=GRAY_L, ec=GRAY, fs=11.5, weight="bold")
+    h = 1.9
+    # just in time: stay in Python
+    yj = 10.0
+    box(ax, 6.0, yj, 5.4, h, "torch.compile\n(just in time)", fc=BLUE_L, ec=BLUE, fs=10.5)
+    box(ax, 13.0, yj, 5.6, h, "Inductor, at the\nfirst call", fc=BLUE_L, ec=BLUE, fs=10.5)
+    box(ax, 20.2, yj, 3.2, h, "none\n(Python)", fc="white", ec=BLUE, fs=10)
+    box(ax, 25.0, yj, 6.8, h, "Python server\n(PyTorch installed)", fc="white", ec=BLUE, fs=10.5)
+    arrow(ax, 4.5, 7.4, 6.0, yj + h / 2)
+    for x0, x1 in [(11.4, 13.0), (18.6, 20.2), (23.4, 25.0)]:
+        arrow(ax, x0 + 0.05, yj + h / 2, x1 - 0.05, yj + h / 2)
+    # ahead of time: one exported graph, three roads
+    box(ax, 6.0, 0.4, 5.4, 8.0, "torch.export\n\none whole\ngraph,\nahead of time", fc=PURPLE_L, ec=PURPLE,
+        fs=10.5)
+    arrow(ax, 4.5, 6.0, 6.0, 5.6)
+    roads = [(6.3, "AOTInductor", ".pt2", "C++ server\n(no Python)", GREEN, GREEN_L),
+             (3.4, "ExecuTorch\n+ a backend", ".pte", "phone, edge\ndevice", ORANGE, ORANGE_L),
+             (0.5, "ONNX exporter", ".onnx", "ONNX Runtime,\nTensorRT, OpenVINO", RED, RED_L)]
+    for y, comp, f, where, ec, fc in roads:
+        box(ax, 13.0, y, 5.6, h, comp, fc=fc, ec=ec, fs=10.5)
+        box(ax, 20.2, y, 3.2, h, f, fc="white", ec=ec, fs=11.5, weight="bold")
+        box(ax, 25.0, y, 6.8, h, where, fc="white", ec=ec, fs=10.5)
+        for x0, x1 in [(11.4, 13.0), (18.6, 20.2), (23.4, 25.0)]:
+            arrow(ax, x0 + 0.05, y + h / 2, x1 - 0.05, y + h / 2)
+    ax.text(16, -0.75, "serving systems (NVIDIA Triton Inference Server, vLLM) add batching and an API on top",
+            ha="center", va="center", fontsize=10, color=GRAY)
+    return fig
+
+
 TEXT_SCALE = {"w13-fusion": 1.15, "w13-compile-stack": 1.1, "w13-export-paths": 1.1,
               "w13-prefill-decode": 1.3, "w13-continuous-batching": 1.2, "w13-kv-cache": 1.15,
-              "w13-cuda-vs-triton": 1.1, "w13-kernel-routes": 1.15, "w13-deploy-path": 1.3}
+              "w13-cuda-vs-triton": 1.1, "w13-kernel-routes": 1.15, "w13-deploy-path": 1.3,
+              "w13-deploy-targets": 1.25}
 
 FIGS = {"w13-fusion": fig_fusion, "w13-compile-stack": fig_compile_stack,
         "w13-export-paths": fig_export_paths, "w13-prefill-decode": fig_prefill_decode,
         "w13-kv-cache": fig_kv_cache, "w13-continuous-batching": fig_continuous_batching,
         "w13-cuda-vs-triton": fig_cuda_vs_triton,
         "w13-kernel-routes": fig_kernel_routes,
-        "w13-deploy-path": fig_deploy_path}
+        "w13-deploy-path": fig_deploy_path,
+         "w13-deploy-targets": fig_deploy_targets}
 
 if __name__ == "__main__":
     png = Path(sys.argv[sys.argv.index("--png") + 1]) if "--png" in sys.argv else None
