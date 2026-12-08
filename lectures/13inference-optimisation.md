@@ -83,7 +83,7 @@ model.pt  ─────────────►   ? ? ?   ─────�
 | run | `eval()`, `inference_mode()` | skip training-only work |
 | optimise | `torch.compile` (ML compiler) | too many small kernels |
 | optimise | Triton | an op no compiler makes fast |
-| package | ONNX + ONNX Runtime | the app cannot run PyTorch |
+| package | `torch.export`, ONNX + ONNX Runtime | the target cannot run Python |
 | run | TensorRT | top speed on one NVIDIA GPU |
 | serve | KV cache | generation recomputes the past |
 | serve | continuous batching, vLLM | many users, many lengths |
@@ -607,6 +607,21 @@ Why write a kernel yourself?
 
 ---
 
+## 🆕 A close cousin: NVIDIA's CUDA Tile (cuTile)
+
+**cuTile Python**: NVIDIA's own block-level DSL (domain-specific language) in Python, for CUDA 13.1+. Same idea as Triton, a different route to the GPU:
+
+| | Triton | cuTile Python |
+|---|---|---|
+| you write | one block (a "program") | one block, on **tiles** |
+| my data | `pid*B + tl.arange(0, B)` | `ct.load(x, index=(bid,), shape=(B,))` |
+| array edge | you write a mask | the load pads the edge tile |
+| runs on | NVIDIA, AMD | NVIDIA, compute capability 8.x+ |
+
+> cuTile docs: tile programs have "no exposure to individual threads within the block". It does not run on the T4 (7.5), so the labs use Triton.
+
+---
+
 ## 🖼️ One thread per element vs one program per block
 
 ![h:440](img/w13-cuda-vs-triton.svg)
@@ -738,20 +753,76 @@ The next section addresses a different requirement: using the model in another l
 
 <!-- _class: lead -->
 
-# 📦 Leave PyTorch: ONNX, ONNX Runtime, TensorRT
+# 📦 Leave PyTorch: deployment roads, ONNX, TensorRT
 
 ---
 
-## 🤔 Question: the app cannot install PyTorch
+## 🤔 Question: one trained model, many places to run it
 
 ```text
-our model:   model.pt  ->  needs Python + PyTorch to run
-
-the apps:    a C++ web service      a phone app       a web page
-             no Python              no PyTorch        JavaScript only
+a Python web server            PyTorch is installed
+a C++ server                   no Python at all
+a phone or a small device      little memory, a battery, its own chips
+engines from other vendors     NVIDIA, Intel, a web browser, ...
 ```
 
-**Question:** how do we hand the trained model to a program that cannot run PyTorch?
+**Question:** can one recipe serve all four places? What does each one need from us: a compiler, a file, or both?
+
+> Vendor engines: NVIDIA's TensorRT, Intel's OpenVINO (Open Visual Inference and Neural network Optimization).
+
+---
+
+## 🗺️ Answer: the target decides the road
+
+**Answer:** compile **just in time** (JIT) in Python, or **ahead of time** (AOT) into a file:
+
+![h:460](img/w13-deploy-targets.svg)
+
+---
+
+## 🧭 The roads in one table
+
+| Target | You ship | Runs it | Speed from |
+|---|---|---|---|
+| Python server | nothing new | PyTorch + Inductor | `torch.compile` |
+| C++ server | AOTInductor `.pt2` | C++ with libtorch | compiled ahead of time |
+| phone, edge | ExecuTorch `.pte` | ExecuTorch + XNNPACK, Core ML | quantisation per chip |
+| any vendor | `.onnx` | ONNX Runtime, TensorRT, OpenVINO | fusion, quantisation |
+| many users | any file above | Triton Inference Server, vLLM | continuous batching |
+
+> ⚠️ **Do not confuse:** NVIDIA **Triton Inference Server** is a serving system. The **Triton** language, which we used to write GPU kernels, is a different tool with the same name.
+
+---
+
+## 🧩 `torch.export`: the shared first step
+
+```python
+from torch.export import Dim
+ep = torch.export.export(model, (example,),                    # one whole graph,
+                         dynamic_shapes=({0: Dim("batch")},))   # ahead of time
+
+pt2 = torch._inductor.aoti_compile_and_package(ep, package_path="cnn.pt2")
+runner = torch._inductor.aoti_load_package(pt2)   # C++: AOTIModelPackageLoader
+y = runner(x)                                      # same output as eager, any batch
+```
+
+- **AOTInductor** builds "shared libraries ... for deployment in non-Python environments". ExecuTorch and the ONNX exporter (`dynamo=True`) build on the same exported graph
+- ⚠️ **One whole graph or nothing**: a branch on tensor values is an **error** here, where `torch.compile` only adds a graph break
+
+> `07_export_targets.py`: the `.pt2` (3.8 MiB, mebibytes) and `.onnx` both match eager; ExecuTorch not run here.
+
+---
+
+## 🤔 Question: one file that every vendor's engine can read
+
+```text
+the same model must run on:   an NVIDIA GPU server     with NVIDIA's engine
+                              an Intel CPU server      with Intel's engine
+                              a web page               in the browser
+                              a C# desktop app         no Python at all
+```
+
+`.pt2` and `.pte` files are read only by PyTorch's own runtimes. **Question:** is there one file format that engines from **different vendors** all read?
 
 ---
 
@@ -1018,8 +1089,9 @@ where    CPUExecutionProvider · CUDAExecutionProvider · TensorrtExecutionProvi
 | | What it is | Use it when |
 |---|---|---|
 | `torch.compile` | a compiler inside PyTorch | you stay in Python and PyTorch |
+| `torch.export` | one graph, ahead of time | the first step to `.pt2`, `.pte`, `.onnx` |
 | ONNX | a **file format** | the model must leave PyTorch |
-| ONNX Runtime | an **engine** that runs ONNX files | C++, C#, Java, JS (JavaScript), CPU servers |
+| ONNX Runtime | an **engine** for ONNX files | C++, C#, Java, JS (JavaScript), CPU servers |
 | TensorRT | NVIDIA's **engine builder** | an NVIDIA GPU, maximum speed |
 
 - 📏 Our CPU benchmark: the CNN gained (fusion), the big-matmul MLP (multilayer perceptron) almost nothing: **measure your own model**
@@ -1505,6 +1577,7 @@ Our arithmetic, not a measurement: 16 M floats (≈ 16.8 million) at the T4's 32
 | **Eager vs `torch.compile` vs ONNX Runtime** | `02_benchmark.py` (`--model cnn`, `--model mlp`) |
 | KV cache: same tokens, how much faster | `03_kv_cache.py` |
 | Static vs continuous batching | `04_batching_sim.py` (`--slots 8`, `32`) |
+| Export once: `.pt2` and `.onnx` | `07_export_targets.py` |
 
 **Predict first:** on a Colab T4, which runtime wins at batch 1? At batch 64?
 
@@ -1600,6 +1673,9 @@ The opening picture, now with every box filled in. Inference is mostly **memory-
 
 | Term | Meaning in this lecture |
 |---|---|
+| `torch.export` | One whole graph captured ahead of time (an `ExportedProgram`) |
+| AOTInductor | Inductor run ahead of time: a `.pt2` package that C++ can load |
+| ExecuTorch | PyTorch's runtime for phones and edge devices (`.pte` files) |
 | Opset | Versioned specification of ONNX operators |
 | TensorRT engine | NVIDIA-targeted optimised executable inference plan |
 | Prefill / decode | Prompt-processing / token-by-token generation phases |
@@ -1613,6 +1689,8 @@ The opening picture, now with every box filled in. Inference is mostly **memory-
 
 - PyTorch: [Introduction to torch.compile](https://docs.pytorch.org/tutorials/intermediate/torch_compile_tutorial.html) · [`torch.compile` API](https://docs.pytorch.org/docs/stable/generated/torch.compile.html)
 - Triton: [Introduction](https://triton-lang.org/main/programming-guide/chapter-1/introduction.html) · [Vector Addition tutorial](https://triton-lang.org/main/getting-started/tutorials/01-vector-add.html) · [Debugging and the interpreter](https://triton-lang.org/main/programming-guide/chapter-3/debugging.html) · Tillet, Kung, Cox, *Triton: an intermediate language and compiler for tiled neural network computations* (MAPL 2019: ACM Workshop on Machine Learning and Programming Languages)
+- Deployment: [torch.export](https://docs.pytorch.org/docs/stable/export.html) · [AOTInductor](https://docs.pytorch.org/docs/stable/torch.compiler_aot_inductor.html) · [ExecuTorch](https://github.com/pytorch/executorch) · [Triton Inference Server, PyTorch backend](https://github.com/triton-inference-server/pytorch_backend) · [TorchServe](https://github.com/pytorch/serve) (now "no longer actively maintained")
+- NVIDIA: [cuTile Python](https://docs.nvidia.com/cuda/cutile-python/) ([execution model](https://docs.nvidia.com/cuda/cutile-python/execution.html))
 - CuPy: [User-defined kernels](https://docs.cupy.dev/en/stable/user_guide/kernel.html) (`ElementwiseKernel`, `RawKernel`)
 
 
