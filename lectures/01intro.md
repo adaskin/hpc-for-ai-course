@@ -246,7 +246,7 @@ GradScaler exists precisely because of this.
 The matmul formula is useful later: when they profile a transformer,
 you can estimate theoretical FLOPs and compare against hardware peak.
 Example: 4096×4096 matmul ≈ 2×(4096)³ ≈ 1.4×10¹¹ FLOPs ≈ 140 GFLOP.
-On an RTX 4090 (73 TFLOP/s), that's ~2 µs theoretical.
+On an RTX 4090 (73 TFLOP/s), that's ~2 ms theoretical (1.4e11 ÷ 7.3e13 = 1.9 ms).
 -->
 
 ---
