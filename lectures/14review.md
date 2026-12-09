@@ -95,7 +95,7 @@ Weeks 14–15  PROJECT PRESENTATIONS         (today: review)
 
 ---
 
-## 📐 Two laws you will use all semester
+## 📐 Two laws we used all semester
 
 **Amdahl's law**: the serial fraction is the ceiling.
 
@@ -103,11 +103,11 @@ $$S(N) = \frac{1}{(1-P) + P/N}$$
 
 $P$ = parallel fraction, $N$ = workers. With $P = 0.95$ the limit is **20×**.
 
-**Roofline model**: you are limited by compute or by memory.
+**Roofline model**: a program was limited by compute or by memory.
 
 $$\text{arithmetic intensity} = \frac{\text{FLOPs}}{\text{bytes moved}}$$
 
-- Left of the ridge: **memory-bound** (faster only if you move fewer bytes)
+- Left of the ridge: **memory-bound** (faster only if it moved fewer bytes)
 - Right of the ridge: **compute-bound** (faster only with fewer FLOPs or specialised units)
 
 
@@ -139,7 +139,7 @@ $$\text{arithmetic intensity} = \frac{\text{FLOPs}}{\text{bytes moved}}$$
 
 ## Week 1: Why performance matters
 
-**The frequency wall (about 2005):** clock speeds stopped growing. Speed now comes from **parallelism and specialisation**.
+**The frequency wall (about 2005):** clock speeds stopped growing. Since then, speed has come from **parallelism and specialisation**.
 
 | Prefix | Value |
 |---|---:|
@@ -163,7 +163,7 @@ RTX 4090:   about 73 TFLOP/s  →  1.4e11 / 7.3e13 ≈ 1.9 ms
 ```
 
 - That is the **best case**. Real code reaches a fraction of the peak.
-- Compare the measured time with this number: the gap tells you how much is left to win.
+- We compared the measured time with this number: the gap showed how much was left to win.
 
 
 ---
@@ -215,7 +215,7 @@ dist_sq = A_sq + B_sq.T - 2 * A @ B.T
 
 ## Week 2: Numba
 
-**When NumPy cannot express it** (custom loop, recurrence, data-dependent branching), compile your loop:
+**When NumPy cannot express it** (custom loop, recurrence, data-dependent branching), we compiled the loop:
 
 ```python
 from numba import njit, prange
@@ -226,7 +226,7 @@ def f(A, B):
         ...
 ```
 
-- The first call compiles (slow); later calls run at C speed.
+- The first call compiled (slow); later calls ran at C speed.
 - `prange` splits the iterations over cores: they must be **independent** (Week 3 races apply).
 
 
@@ -323,7 +323,7 @@ Python 3.13+ has an experimental free-threaded build (`python3.13t`), but the ru
 
 ## 📌 Summary: one core, then one machine
 
-- 🔎 **Profile first**: `cProfile` before you change anything
+- 🔎 We **profiled first**: `cProfile` before changing anything
 - ➗ **Amdahl**: the serial part is the ceiling (95% parallel → 20×)
 - 🧮 **Vectorise** (NumPy), then **JIT** (Numba) where vectorising fails
 - 🧵 **Threads** share memory and need locks; **processes** copy data (pickling is the hidden cost)
@@ -336,7 +336,7 @@ Python 3.13+ has an experimental free-threaded build (`python3.13t`), but the ru
 
 **The four questions** every distributed tool must answer: how to **split** the work, where to **assign** it, how to **move** the data, how to **wait** (and what to do when a worker fails).
 
-- **Dask:** parallel collections (`dask.array`, `dask.dataframe`) and lazy task graphs; it answers the questions for you.
+- **Dask:** parallel collections (`dask.array`, `dask.dataframe`) and lazy task graphs; it answered the questions for us.
 - **Ray:** distributed tasks and actors, an object store; used for hyperparameter search and serving.
 - **Granularity:** a task must be big enough to pay for its own scheduling.
 - **Cost of distribution:** serialisation, network latency, scheduling: the Week 3 pickling lesson, now across machines.
@@ -398,7 +398,7 @@ No new material. Weeks 1–6 were fair game:
 
 ## Week 8: Writing kernels
 
-**Numba CUDA: you write the work of one thread.**
+**Numba CUDA: we wrote the work of one thread.**
 
 ```python
 @cuda.jit
@@ -429,7 +429,7 @@ fused:    1 kernel: read x once, keep the rest in registers,
 
 - The arithmetic is the same; the **bytes** are 3× fewer.
 - For a memory-bound kernel, 3× fewer bytes means about 3× faster.
-- `torch.compile` (Week 13) fuses for you, but you need to know what fusion does.
+- `torch.compile` (Week 13) fused kernels for us, but we needed to know what fusion did.
 
 
 ---
@@ -465,7 +465,7 @@ fused:    1 kernel: read x once, keep the rest in registers,
 | **Tiling** | load a $T \times T$ tile into shared memory once, reuse it | VRAM traffic ÷ $T$ |
 | **Avoiding bank conflicts** | different threads hit different shared-memory banks | no serialised accesses |
 
-**Profile before you tune:** `torch.profiler` shows kernel launches, memory copies and idle gaps.
+**We profiled before tuning:** `torch.profiler` showed kernel launches, memory copies and idle gaps.
 
 > Week 9 applies Weeks 1–6 (profiling, bandwidth, the roofline) to GPU kernels.
 
@@ -650,7 +650,7 @@ Split **inside a layer** (Megatron style): $Y = \text{GELU}(XW_1)\,W_2$
 - Split $W_2$ by **rows**: each GPU computes a partial sum.
 - One **all-reduce** adds the partial sums.
 
-**Why this order?** GELU (Gaussian error linear unit) is element-wise, so it runs on each column shard alone. With a row split of $W_1$ you would need the sum **before** GELU, and
+**Why this order?** GELU (Gaussian error linear unit) is element-wise, so it ran on each column shard alone. With a row split of $W_1$ we would have needed the sum **before** GELU, and
 $\text{GELU}(a+b) \ne \text{GELU}(a)+\text{GELU}(b)$.
 
 > One all-reduce per MLP in the forward pass and one in the backward pass: it needs **NVLink** (NVIDIA's fast GPU-to-GPU link), so keep it inside one machine.
@@ -815,7 +815,7 @@ bytes per element (fp32):  eager 44   →   fused 8
 
 ## Week 13: Triton
 
-**A Python-like language for GPU kernels.** You write one **block** (program), not one thread.
+**A Python-like language for GPU kernels.** We wrote one **block** (program), not one thread.
 
 ```python
 @triton.jit
@@ -872,7 +872,7 @@ Every Triton kernel: **pid → offsets → mask → load → compute → store**
 | 1 | 0.51 ms | 0.49 ms | **0.30 ms** |
 | 64 | 21.3 ms | 7.3 ms | **4.9 ms** |
 
-Numbers move by 10–30% between runs: **measure your own model.**
+The numbers moved by 10–30% between runs, so we **measured our own model.**
 
 
 ---
@@ -916,7 +916,7 @@ Llama-3-8B:  2 × 32 ×  8 × 128 × 2 = 131 072 B = 128 KiB per token  (GQA: 8 
 
 ![h:420](img/w13-continuous-batching.svg)
 
-> One GPU, many requests of different lengths: how do you keep every slot busy?
+> One GPU, many requests of different lengths: how did we keep every slot busy?
 
 
 ---
@@ -1060,9 +1060,9 @@ Latency or cost too high. Where does the time go?
 
 ---
 
-## ⚠️ The five mistakes to avoid
+## ⚠️ The five mistakes we learned to avoid
 
-1. **Optimising without profiling.** You will fix the wrong thing.
+1. **Optimising without profiling.** We fixed the wrong thing.
 2. **Assuming threads always help.** The GIL blocks Python bytecode: use processes or C extensions.
 3. **Passing large arrays through `ProcessPoolExecutor`.** Use `fork` and copy-on-write, `shared_memory`, or file names.
 4. **Adding GPUs when the bottleneck is data loading or the serial fraction.** Amdahl still applies.
@@ -1109,7 +1109,7 @@ Latency or cost too high. Where does the time go?
 
 ---
 
-## 🎓 What you should be able to do now
+## 🎓 What we learned to do
 
 - **Profile** a Python or PyTorch workload and find the bottleneck.
 - **Vectorise** with NumPy and **JIT** with Numba where vectorising fails.
