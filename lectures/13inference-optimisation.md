@@ -778,6 +778,9 @@ engines from other vendors     NVIDIA, Intel, a web browser, ...
 
 ![h:460](img/w13-deploy-targets.svg)
 
+> GGUF: Stores tensor weights, tokenizer, and architectural metadata; relies on the runtime (llama.cpp) to hardcode the model's execution logic.
+> ONNX: Stores a complete, hardware-agnostic computation graph (operators) alongside weights, making it self-contained for any compatible inference engine.
+
 ---
 
 ## 🧭 The roads in one table
