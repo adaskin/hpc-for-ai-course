@@ -879,6 +879,27 @@ So “ONNX vs TensorRT” is usually the wrong comparison. A common path is **Py
 
 ---
 
+### Similarly 
+
+```text
+GGUF
+  a self-contained binary format: weights + tokenizer + architecture metadata
+          |
+          v
+llama.cpp (and wrappers like Ollama / LM Studio)
+  an inference engine with hardcoded C++ model architectures
+          |
+          v
+GGML Compute Backends
+  low-level tensor libraries (CPU SIMD/AVX, CUDA, Metal, Vulkan, ROCm)
+          |
+          v
+Hardware
+  CPU, NVIDIA GPU, Apple Silicon, AMD GPU, ...
+```
+
+---
+
 ## 🖼️ Three roads to a faster model
 
 ![h:440](img/w13-export-paths.svg)
